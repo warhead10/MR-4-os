@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Mr4 Mart OS watchdog every 2 minutes
+
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=120s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

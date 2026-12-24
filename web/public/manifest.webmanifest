@@ -1,0 +1,9 @@
+{
+  "name": "Mr4 Mart OS",
+  "short_name": "Mr4 OS",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b1120",
+  "theme_color": "#0b1120",
+  "orientation": "portrait"
+}

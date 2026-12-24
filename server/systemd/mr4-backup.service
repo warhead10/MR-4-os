@@ -1,0 +1,7 @@
+[Unit]
+Description=Mr4 Mart OS Nightly SQLite Backup
+
+[Service]
+Type=oneshot
+User=__APP_USER__
+ExecStart=/bin/bash __APP_DIR__/server/scripts/backup.sh
