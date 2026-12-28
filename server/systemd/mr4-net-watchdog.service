@@ -4,4 +4,4 @@ After=network.target
 
 [Service]
 Type=oneshot
-ExecStart=/bin/bash __APP_DIR__/server/scripts/net_watchdog.sh
+ExecStart=/usr/local/bin/mr4-net-watchdog.sh

@@ -82,33 +82,32 @@ else
 fi
 chmod +x "$SERVER_DIR/scripts/"*.sh
 
-# 4. Build PWA if not already prebuilt
+# 4. Build PWA (always rebuild if web/ sources exist & npm is present; otherwise keep prebuilt static/)
 echo "==> [4/7] Checking React PWA bundle..."
-if [ ! -f "$SERVER_DIR/static/index.html" ]; then
-  if command -v npm >/dev/null 2>&1 && [ -d "$WEB_DIR" ]; then
-    echo "Building PWA into server/static/..."
-    cd "$WEB_DIR"
-    npm install --no-audit --no-fund
-    npm run build
-    cd "$SERVER_DIR"
-  else
-    echo "NOTE: server/static/index.html missing and npm not found. API will still run."
-  fi
+if command -v npm >/dev/null 2>&1 && [ -d "$WEB_DIR" ] && [ -f "$WEB_DIR/package.json" ]; then
+  echo "Building latest React PWA into server/static/..."
+  cd "$WEB_DIR"
+  npm install --no-audit --no-fund
+  npm run build
+  cd "$SERVER_DIR"
+elif [ -f "$SERVER_DIR/static/index.html" ]; then
+  echo "Using prebuilt PWA bundle at server/static/."
 else
-  echo "PWA bundle already present at server/static/."
+  echo "NOTE: server/static/index.html missing and npm not found. API will still run."
 fi
 
 # 5. Run full smoke test
 echo "==> [5/7] Running smoke tests..."
 python scripts/smoke_test.py
 
-# 6. Install systemd auto-start, 2-min watchdog & nightly backup
-echo "==> [6/7] Installing systemd services (auto-restart, 2-min watchdog, nightly backup)..."
+# 6. Install systemd auto-start, root-owned 2-min watchdog & nightly backup
+echo "==> [6/7] Installing systemd services (auto-restart, root-owned 2-min watchdog, nightly backup)..."
+sudo install -m 0755 -o root -g root "$SERVER_DIR/scripts/net_watchdog.sh" /usr/local/bin/mr4-net-watchdog.sh
+
 sed "s|/home/rhead/mr4-mart-os|$APP_DIR|g; s|User=rhead|User=$APP_USER|g" \
   "$SERVER_DIR/systemd/mr4-server.service" | sudo tee /etc/systemd/system/mr4-server.service >/dev/null
 
-sed "s|__APP_DIR__|$APP_DIR|g" \
-  "$SERVER_DIR/systemd/mr4-net-watchdog.service" | sudo tee /etc/systemd/system/mr4-net-watchdog.service >/dev/null
+sudo cp "$SERVER_DIR/systemd/mr4-net-watchdog.service" /etc/systemd/system/mr4-net-watchdog.service
 sudo cp "$SERVER_DIR/systemd/mr4-net-watchdog.timer" /etc/systemd/system/mr4-net-watchdog.timer
 
 sed "s|__APP_DIR__|$APP_DIR|g; s|__APP_USER__|$APP_USER|g" \
@@ -116,7 +115,8 @@ sed "s|__APP_DIR__|$APP_DIR|g; s|__APP_USER__|$APP_USER|g" \
 sudo cp "$SERVER_DIR/systemd/mr4-backup.timer" /etc/systemd/system/mr4-backup.timer
 
 sudo systemctl daemon-reload
-sudo systemctl enable --now mr4-server.service
+sudo systemctl enable mr4-server.service
+sudo systemctl restart mr4-server.service
 sudo systemctl enable --now mr4-net-watchdog.timer
 sudo systemctl enable --now mr4-backup.timer
 

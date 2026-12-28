@@ -4,18 +4,25 @@ import base64
 import hashlib
 import hmac
 import secrets
+import time
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import jwt
-from fastapi import Depends, HTTPException, Request, status
+from fastapi import Depends, HTTPException, Request, Response, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from app.config import settings
 from app.db import get_db
 
-_PBKDF2_ITERS = 200_000
+COOKIE_NAME = "mr4_session"
+_PBKDF2_ITERS = 240_000
 _bearer = HTTPBearer(auto_error=False)
+
+# In-memory brute-force protection: key -> list of failed attempt timestamps + lockout_until
+_failed_attempts: dict[str, list[float]] = defaultdict(list)
+_locked_until: dict[str, float] = {}
 
 
 def hash_pin(pin: str) -> str:
@@ -37,16 +44,83 @@ def verify_pin(pin: str, stored: str) -> bool:
         return False
 
 
-def create_token(user_id: int, username: str, role: str) -> str:
+def _rate_key(request: Request, username: str) -> str:
+    ip = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+    if not ip and request.client:
+        ip = request.client.host
+    return f"{ip or 'unknown'}::{username.strip().lower()}"
+
+
+def check_login_rate_limit(request: Request, username: str) -> None:
+    key = _rate_key(request, username)
+    now = time.monotonic()
+    until = _locked_until.get(key, 0.0)
+    if until > now:
+        retry_after = max(1, int(round(until - now)))
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"Too many failed attempts. Try again in {retry_after}s.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+
+def record_login_failure(request: Request, username: str) -> int:
+    key = _rate_key(request, username)
+    now = time.monotonic()
+    window_start = now - settings.auth_lockout_seconds
+    attempts = [t for t in _failed_attempts[key] if t >= window_start]
+    attempts.append(now)
+    _failed_attempts[key] = attempts
+    if len(attempts) >= settings.auth_max_attempts:
+        _locked_until[key] = now + settings.auth_lockout_seconds
+        _failed_attempts[key].clear()
+        return 0
+    return settings.auth_max_attempts - len(attempts)
+
+
+def clear_login_failures(request: Request, username: str) -> None:
+    key = _rate_key(request, username)
+    _failed_attempts.pop(key, None)
+    _locked_until.pop(key, None)
+
+
+def reset_rate_limiter() -> None:
+    """Helper for tests."""
+    _failed_attempts.clear()
+    _locked_until.clear()
+
+
+def create_token(user_id: int, username: str, role: str, *, remember: bool = False) -> tuple[str, int]:
     now = datetime.now(timezone.utc)
+    ttl_seconds = (
+        settings.jwt_remember_days * 86400 if remember else settings.jwt_expire_hours * 3600
+    )
     payload = {
         "sub": str(user_id),
         "username": username,
         "role": role,
         "iat": int(now.timestamp()),
-        "exp": int((now + timedelta(hours=settings.jwt_expire_hours)).timestamp()),
+        "exp": int((now + timedelta(seconds=ttl_seconds)).timestamp()),
     }
-    return jwt.encode(payload, settings.jwt_secret, algorithm="HS256")
+    return jwt.encode(payload, settings.jwt_secret, algorithm="HS256"), ttl_seconds
+
+
+def set_session_cookie(response: Response, request: Request, token: str, max_age: int) -> None:
+    proto = request.headers.get("x-forwarded-proto", request.url.scheme).lower()
+    is_https = settings.cookie_secure or proto == "https"
+    response.set_cookie(
+        key=COOKIE_NAME,
+        value=token,
+        max_age=max_age,
+        httponly=True,
+        samesite="lax",
+        secure=is_https,
+        path="/",
+    )
+
+
+def clear_session_cookie(response: Response) -> None:
+    response.delete_cookie(key=COOKIE_NAME, path="/")
 
 
 def _decode_token(token: str) -> dict[str, Any]:
@@ -55,15 +129,28 @@ def _decode_token(token: str) -> dict[str, Any]:
     except jwt.PyJWTError as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or expired token",
+            detail="Invalid or expired session",
         ) from exc
+
+
+def extract_token(
+    request: Request,
+    creds: HTTPAuthorizationCredentials | None = None,
+) -> str | None:
+    # Prefer Authorization header, then HttpOnly session cookie (no query-string JWT leaks!)
+    if creds and creds.credentials:
+        return creds.credentials
+    cookie_tok = request.cookies.get(COOKIE_NAME)
+    if cookie_tok:
+        return cookie_tok
+    return None
 
 
 def get_current_user(
     request: Request,
     creds: HTTPAuthorizationCredentials | None = Depends(_bearer),
 ) -> dict[str, Any]:
-    token: str | None = creds.credentials if creds else request.query_params.get("token")
+    token = extract_token(request, creds)
     if not token:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required")
 

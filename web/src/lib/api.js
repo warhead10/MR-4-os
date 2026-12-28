@@ -1,39 +1,55 @@
 import { enqueueOffline, listOffline, removeOffline } from "./offlineQueue";
 
-const TOKEN_KEY = "mr4_token";
 const USER_KEY = "mr4_user";
+const RETRYABLE_HTTP = new Set([502, 503, 504]);
 
-export const getToken = () => localStorage.getItem(TOKEN_KEY) || "";
 export const getSavedUser = () => {
   try { return JSON.parse(localStorage.getItem(USER_KEY) || "null"); } catch { return null; }
 };
-export const saveSession = (token, user) => {
-  localStorage.setItem(TOKEN_KEY, token);
+export const saveUser = (user) => {
   localStorage.setItem(USER_KEY, JSON.stringify(user));
 };
-export const clearSession = () => {
-  localStorage.removeItem(TOKEN_KEY);
+export const clearUser = () => {
   localStorage.removeItem(USER_KEY);
+  localStorage.removeItem("mr4_token"); // clean up legacy v1 token if present
 };
 
+function isNetworkOrGatewayError(err) {
+  return err instanceof TypeError || (err && err.retryable === true);
+}
+
 export async function apiFetch(path, options = {}) {
-  const token = getToken();
   const headers = { ...(options.headers || {}) };
-  if (token) headers.Authorization = `Bearer ${token}`;
   if (options.body && !(options.body instanceof FormData) && !headers["Content-Type"]) {
     headers["Content-Type"] = "application/json";
   }
-  const resp = await fetch(path, { ...options, headers });
-  if (resp.status === 401) {
-    clearSession();
-    window.dispatchEvent(new Event("mr4-auth-expired"));
-    throw new Error("Session expired — please sign in again.");
+
+  // Uses HttpOnly session cookie (same-origin) — no JWT sitting in localStorage or URLs!
+  const resp = await fetch(path, { ...options, headers, credentials: "same-origin" });
+
+  if (RETRYABLE_HTTP.has(resp.status)) {
+    const err = new Error(`Server temporarily unavailable (${resp.status}) — queued for retry.`);
+    err.retryable = true;
+    throw err;
   }
-  if (!resp.ok) {
-    let msg = `HTTP ${resp.status}`;
+
+  if (resp.status === 401) {
+    const isAuthRoute = path.startsWith("/api/auth/login") || path.startsWith("/api/auth/setup-owner");
+    if (!isAuthRoute) {
+      clearUser();
+      window.dispatchEvent(new Event("mr4-auth-expired"));
+    }
+    let msg = "Incorrect username or password.";
     try { const j = await resp.json(); msg = j.detail || msg; } catch {}
     throw new Error(msg);
   }
+
+  if (!resp.ok) {
+    let msg = `Request failed (${resp.status})`;
+    try { const j = await resp.json(); msg = j.detail || msg; } catch {}
+    throw new Error(msg);
+  }
+
   const ct = resp.headers.get("content-type") || "";
   if (ct.includes("application/json")) return resp.json();
   return resp;
@@ -47,7 +63,7 @@ export async function uploadOCR(docType, businessDate, files) {
   try {
     return await apiFetch("/api/ocr/upload", { method: "POST", body: form });
   } catch (err) {
-    if (err instanceof TypeError) {
+    if (isNetworkOrGatewayError(err)) {
       await enqueueOffline({ kind: "ocr_upload", docType, businessDate, files });
       return { queued_offline: true };
     }
@@ -59,7 +75,7 @@ export async function saveCloseout(payload) {
   try {
     return await apiFetch("/api/closeout/save", { method: "POST", body: JSON.stringify(payload) });
   } catch (err) {
-    if (err instanceof TypeError) {
+    if (isNetworkOrGatewayError(err)) {
       await enqueueOffline({ kind: "closeout_save", payload });
       return { queued_offline: true };
     }
@@ -84,10 +100,15 @@ export async function flushOfflineQueue() {
       await removeOffline(item.id);
       sent += 1;
     } catch (err) {
-      if (err instanceof TypeError) break; // Still offline
+      if (isNetworkOrGatewayError(err)) break;
     }
   }
   return { sent, remaining: (await listOffline()).length };
+}
+
+export async function logoutSession() {
+  try { await apiFetch("/api/auth/logout", { method: "POST" }); } catch {}
+  clearUser();
 }
 
 export async function downloadPrintableSheetPDF() {

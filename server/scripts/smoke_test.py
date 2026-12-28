@@ -50,19 +50,26 @@ def main() -> None:
         assert {"Andrews", "Ben E. Keith", "Dr Pepper", "Pepsi", "Coca-Cola", "Everfresh"} <= vendor_names
         print("[OK] DB schema initialized, 80 slots & 6 vendors seeded.")
 
-        # 2. Auth roundtrip
-        ph = hash_pin("4821")
-        assert verify_pin("4821", ph) and not verify_pin("0000", ph)
-        tok = create_token(1, "owner", "owner")
-        assert isinstance(tok, str) and len(tok) > 20
-        print("[OK] Auth PBKDF2 + JWT working.")
+        # 2. Auth roundtrip (v2 tuple token + ttl)
+        ph = hash_pin("482199")
+        assert verify_pin("482199", ph) and not verify_pin("000000", ph)
+        tok, ttl = create_token(1, "owner", "owner", remember=True)
+        assert isinstance(tok, str) and len(tok) > 20 and ttl == 30 * 86400
+        print("[OK] Auth PBKDF2 + JWT (v2 remember-device) working.")
 
-        # 3. Midnight business date rollover (IMG_9677 closed 12/20/26 12:02 AM CT -> 2026-12-19)
+        # 3. Midnight business date rollover + strict validator
+        from app.utils.dates import validate_business_date
         late_dt = datetime(2026, 12, 20, 0, 2, 24, tzinfo=ZoneInfo("America/Chicago"))
         assert current_business_date(late_dt) == "2026-12-19"
         noon_dt = datetime(2026, 12, 20, 12, 0, 0, tzinfo=ZoneInfo("America/Chicago"))
         assert current_business_date(noon_dt) == "2026-12-20"
-        print("[OK] Business date cutoff (America/Chicago) working.")
+        assert validate_business_date("2026-12-21") == "2026-12-21"
+        try:
+            validate_business_date("banana")
+            raise AssertionError("Expected ValueError for 'banana'")
+        except ValueError:
+            pass
+        print("[OK] Business date cutoff & strict YYYY-MM-DD validator working.")
 
         # 4. Lottery calcSold including $3 pack size 75 vs 125
         sold, max_c, flags = calc_sold(open_val=48, end_val=8, face_value=10)
@@ -141,7 +148,15 @@ def main() -> None:
         assert res["total_credit_card"] == 2462.91
         assert res["total_business"] == 4190.05
         assert res["cash_to_deposit"] == -952.86
-        print("[OK] Closeout formula exact.")
+        # Verify optional vendor cash paid out subtracts from Cash to Deposit (e.g. Fellfree $432)
+        res_po = calc_closeout(
+            taxable_sales=1582.35, non_tax_sales=123.34, lotto_net_sales=372.00,
+            scratch_lottery_sales=1000.00, gas_tank_sales=981.78, sales_tax=130.58,
+            pos_credit_debit=2325.84, offer_tenders_total=20.45, gas_outside_cc=116.62,
+            lottery_payouts=2680.00, vendor_cash_paid_out=432.00,
+        )
+        assert res_po["cash_to_deposit"] == -1384.86
+        print("[OK] Closeout formula exact (incl. optional vendor cash paid out).")
 
         # 9. Verify all 7 OCR handlers register cleanly
         from app.ocr.handlers import HANDLERS, register_default_handlers
@@ -181,6 +196,49 @@ def main() -> None:
             "offer_tenders": {"altri": 32.25, "loyal": 10.40, "alpvd": 5.50},
         })[0]
         print("[OK] 12/21/2026 real receipt checksums verified to the penny.")
+
+        # 13. Rollover check with $0 transition row must NOT crash (no KeyError 500!)
+        from app.services.rollover_check import verify_rollovers_for_date
+        rc = verify_rollovers_for_date("2026-12-21", [{"slot_no": 12, "value": 0, "flags": ["rollover_detected"]}])
+        assert not rc["verified"] and any("$0" in m for m in rc["mismatches"])
+        print("[OK] Rollover check handles $0 rows safely.")
+
+        # 14. FastAPI security regression checks (path traversal, 404, auth lockout, bad date, lock bypass)
+        from fastapi.testclient import TestClient
+        from app.auth import reset_rate_limiter
+        from app.main import app
+
+        reset_rate_limiter()
+        with TestClient(app) as client:
+            # Traversal MUST be blocked
+            assert client.get("/%2e%2e/.env").status_code == 404
+            assert client.get("/..%2f.env").status_code == 404
+            assert client.get("/api/does-not-exist").status_code == 404
+            assert client.get("/media/secret.jpg").status_code == 404
+            # Public health must NOT leak db_path
+            h = client.get("/api/health").json()
+            assert "db_path" not in h and h["status"] == "ok"
+            # Bootstrap owner + test brute-force lockout (5 attempts)
+            r_setup = client.post("/api/auth/setup-owner", json={"username": "owner", "name": "Boss", "password": "secretpassword"})
+            assert r_setup.status_code == 201
+            # Test bad doc_type & bad date on OCR upload
+            assert client.post("/api/ocr/upload", data={"doc_type": "../evil", "business_date": "2026-12-21"}, files={"files": ("a.jpg", b"x", "image/jpeg")}).status_code == 400
+            assert client.post("/api/ocr/upload", data={"doc_type": "gas_report", "business_date": "banana"}, files={"files": ("a.jpg", b"x", "image/jpeg")}).status_code == 400
+            # Test bad date on closeout save
+            assert client.post("/api/closeout/save", json={"business_date": "banana"}).status_code == 400
+            # Create staff user & test 24h lock immutability + draft revert block
+            assert client.post("/api/auth/users", json={"username": "staff1", "name": "Emp", "role": "staff", "password": "staffpassword"}).status_code == 201
+            client.post("/api/auth/logout")
+            assert client.post("/api/auth/login", json={"username": "staff1", "password": "staffpassword"}).status_code == 200
+            s1 = client.post("/api/closeout/save", json={"business_date": "2026-12-20", "status": "saved", "taxable_sales": 100}).json()
+            s2 = client.post("/api/closeout/save", json={"business_date": "2026-12-20", "status": "saved", "taxable_sales": 120}).json()
+            assert s1["saved_at"] == s2["saved_at"], "saved_at must NOT reset on staff edit!"
+            assert client.post("/api/closeout/save", json={"business_date": "2026-12-20", "status": "draft", "taxable_sales": 120}).status_code == 403
+            # Lockout check after 5 wrong guesses
+            client.post("/api/auth/logout")
+            codes = [client.post("/api/auth/login", json={"username": "owner", "password": "wrong"}).status_code for _ in range(5)]
+            assert codes[-1] == 429, f"Expected 429 lockout on 5th failure, got {codes}"
+        print("[OK] All security & regression checks passed (traversal, 404, lockout, lock bypass, bad dates).")
 
     print("\nALL PHASE 1 SMOKE TESTS PASSED!")
 

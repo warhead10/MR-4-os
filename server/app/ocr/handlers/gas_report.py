@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 from typing import Any
 
+from app.db import get_db, utc_now_iso
 from app.ocr.handlers.base import BaseOCRHandler, OCRResult
 from app.ocr.ollama_client import ollama_client
 from app.ocr.preprocess import prepare_for_ocr
@@ -49,5 +51,25 @@ class GasReportHandler(BaseOCRHandler):
         )
         ok, diffs = check_gas_report_checksum(parsed)
         parsed["checksum_diffs"] = diffs
+        if business_date:
+            with get_db() as conn:
+                conn.execute(
+                    """INSERT INTO gas_reports
+                       (business_date, register, opened_at, closed_at, tank_total_dollars, tank_total_gallons,
+                        outside_cc, cash, breakdown_json, checksum_ok, source_job_id, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(business_date) DO UPDATE SET
+                         register=excluded.register, opened_at=excluded.opened_at, closed_at=excluded.closed_at,
+                         tank_total_dollars=excluded.tank_total_dollars, tank_total_gallons=excluded.tank_total_gallons,
+                         outside_cc=excluded.outside_cc, cash=excluded.cash, breakdown_json=excluded.breakdown_json,
+                         checksum_ok=excluded.checksum_ok, source_job_id=excluded.source_job_id""",
+                    (
+                        business_date, parsed.get("register"), parsed.get("opened_at"), parsed.get("closed_at"),
+                        float(parsed.get("tank_total_dollars") or 0), float(parsed.get("tank_total_gallons") or 0),
+                        float(parsed.get("outside_cc") or 0), float(parsed.get("cash") or 0),
+                        json.dumps({"tanks": parsed.get("tanks") or [], "tier_total_dollars": parsed.get("tier_total_dollars")}),
+                        int(ok), job_id, utc_now_iso(),
+                    ),
+                )
         warnings = [] if ok else [f"Gas report checksum mismatch: {diffs} — verify Outside CC, Cash, and Tank Total."]
         return OCRResult(parsed=parsed, raw_response=raw, model_used=model_used, checksum_ok=ok, warnings=warnings)

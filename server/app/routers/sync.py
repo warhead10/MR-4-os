@@ -37,23 +37,23 @@ def sync_state(_: dict = Depends(get_current_user)) -> dict[str, object]:
 
 @router.get("/stream")
 async def sync_stream(request: Request, user: dict = Depends(get_current_user)) -> StreamingResponse:
-    """Server-Sent Events endpoint for real-time multi-device sync."""
+    """Server-Sent Events endpoint for real-time multi-device sync (HttpOnly cookie or Bearer)."""
 
     async def event_gen():
         hello = json.dumps({"event": "connected", "user": user["username"], "ts": utc_now_iso()})
         yield f"event: connected\ndata: {hello}\n\n"
-        sub = bus.subscribe()
+        q = bus.add_subscriber()
         try:
             while True:
                 if await request.is_disconnected():
                     break
                 try:
-                    ev = await asyncio.wait_for(sub.__anext__(), timeout=20.0)
+                    ev = await asyncio.wait_for(q.get(), timeout=20.0)
                     yield ev.to_sse()
                 except asyncio.TimeoutError:
                     yield ": keep-alive\n\n"
         finally:
-            await sub.aclose()
+            bus.remove_subscriber(q)
 
     return StreamingResponse(
         event_gen(),

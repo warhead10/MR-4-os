@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { flushOfflineQueue, getSavedUser, getToken } from "./lib/api";
+import { flushOfflineQueue, getSavedUser } from "./lib/api";
 import LoginView from "./components/LoginView.jsx";
 import DailyView from "./components/DailyView.jsx";
 import HistoryView from "./components/HistoryView.jsx";
@@ -13,7 +13,7 @@ export default function App() {
   const [syncTick, setSyncTick] = useState(0);
   const [toast, setToast] = useState(null);
   const [isLight, setIsLight] = useState(() => localStorage.getItem("mr4_theme") === "light");
-  const retryDelayRef = useRef(15000); // Backs off 15s -> 30s -> 60s -> 120s (every 2 mins!)
+  const retryDelayRef = useRef(15000); // 15s -> 30s -> 60s -> 120s (every 2m)
 
   useEffect(() => {
     document.body.classList.toggle("light", isLight);
@@ -22,7 +22,7 @@ export default function App() {
 
   const notify = useCallback((msg, isError = false) => {
     setToast({ msg, isError });
-    setTimeout(() => setToast(null), 4000);
+    setTimeout(() => setToast(null), 4200);
   }, []);
 
   useEffect(() => {
@@ -31,7 +31,7 @@ export default function App() {
     return () => window.removeEventListener("mr4-auth-expired", onExpired);
   }, []);
 
-  // Real-time SSE sync + automatic reconnect & offline-queue flush (max 2-min interval)
+  // Real-time SSE sync using HttpOnly session cookie (no JWT in URL!)
   useEffect(() => {
     if (!user) return;
     let es = null;
@@ -40,9 +40,7 @@ export default function App() {
 
     const connect = () => {
       if (cancelled) return;
-      const token = getToken();
-      if (!token) return;
-      es = new EventSource(`/api/sync/stream?token=${encodeURIComponent(token)}`);
+      es = new EventSource("/api/sync/stream", { withCredentials: true });
       es.addEventListener("connected", () => {
         setOnline(true);
         retryDelayRef.current = 15000;
@@ -60,7 +58,7 @@ export default function App() {
         setOnline(false);
         es?.close();
         const delay = retryDelayRef.current;
-        retryDelayRef.current = Math.min(delay * 2, 120000); // Cap at 2 minutes!
+        retryDelayRef.current = Math.min(delay * 2, 120000);
         timer = setTimeout(connect, delay);
       };
     };
@@ -83,21 +81,24 @@ export default function App() {
 
   return (
     <div>
-      <header style={{ background: "var(--header)", borderBottom: "1px solid var(--border)", padding: "12px 14px", position: "sticky", top: 0, zIndex: 20 }}>
-        <div style={{ maxWidth: 820, margin: "0 auto", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-          <div>
-            <div style={{ fontFamily: "var(--serif)", fontSize: 18, color: "var(--accent)" }}>Mr4 Mart OS</div>
-            <div style={{ fontSize: 9, letterSpacing: 2, color: "var(--muted)" }}>MR 4 FOOD MART · {user.role.toUpperCase()}</div>
+      <header className="app-header">
+        <div className="header-inner">
+          <div className="brand-row">
+            <div className="brand-mark">M4</div>
+            <div>
+              <div className="brand-title">Mr4 Mart OS</div>
+              <div className="brand-sub">{user.name || user.username} · {user.role}</div>
+            </div>
           </div>
           <span className={`badge ${online ? "badge-ok" : "badge-warn"}`}>
-            {online ? "● Live" : "● Offline (retry 2m)"}
+            {online ? "● Live" : "● Offline (2m retry)"}
           </span>
         </div>
       </header>
 
       {toast && (
-        <div style={{ position: "fixed", top: 64, left: "50%", transform: "translateX(-50%)", zIndex: 50, maxWidth: 420, width: "92%" }}>
-          <div className={`badge ${toast.isError ? "badge-err" : "badge-ok"}`} style={{ width: "100%", padding: 10, borderRadius: 10, justifyContent: "center" }}>
+        <div style={{ position: "fixed", top: 68, left: "50%", transform: "translateX(-50%)", zIndex: 55, maxWidth: 440, width: "92%" }}>
+          <div className={`badge ${toast.isError ? "badge-err" : "badge-ok"}`} style={{ width: "100%", padding: "11px 14px", borderRadius: 12, justifyContent: "center", fontSize: 12, boxShadow: "var(--shadow)" }}>
             {toast.msg}
           </div>
         </div>

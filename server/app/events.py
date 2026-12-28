@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator
+from typing import Any
 
 from app.db import utc_now_iso
 
@@ -20,7 +20,11 @@ class SyncEvent:
 
 
 class EventBus:
-    """In-process pub/sub fanning out live updates to all connected SSE clients."""
+    """In-process pub/sub fanning out live updates to all connected SSE clients.
+
+    Uses raw asyncio.Queue instances (NOT async generator __anext__ wrapped in wait_for)
+    so Python 3.14 keep-alive timeouts never kill the stream with StopAsyncIteration.
+    """
 
     def __init__(self) -> None:
         self._subscribers: set[asyncio.Queue[SyncEvent]] = set()
@@ -29,15 +33,13 @@ class EventBus:
     def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
 
-    async def subscribe(self) -> AsyncIterator[SyncEvent]:
-        queue: asyncio.Queue[SyncEvent] = asyncio.Queue(maxsize=100)
-        self._subscribers.add(queue)
-        try:
-            while True:
-                item = await queue.get()
-                yield item
-        finally:
-            self._subscribers.discard(queue)
+    def add_subscriber(self) -> asyncio.Queue[SyncEvent]:
+        q: asyncio.Queue[SyncEvent] = asyncio.Queue(maxsize=100)
+        self._subscribers.add(q)
+        return q
+
+    def remove_subscriber(self, q: asyncio.Queue[SyncEvent]) -> None:
+        self._subscribers.discard(q)
 
     def publish(self, event: str, data: dict[str, Any]) -> None:
         ev = SyncEvent(event=event, data=data)

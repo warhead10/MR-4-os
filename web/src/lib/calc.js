@@ -2,12 +2,19 @@
 
 export const DEFAULT_MAX = { 100: 15, 50: 20, 30: 25, 20: 25, 10: 50, 5: 75, 3: 125, 2: 125, 1: 150 };
 
+// Strip commas / currency symbols before parsing (fixes parseFloat("1,234.50") === 1 bug!)
+export function parseMoney(val) {
+  if (val === null || val === undefined || val === "") return 0;
+  const cleaned = String(val).replace(/[$,\s]/g, "");
+  const n = Number(cleaned);
+  return Number.isFinite(n) ? n : 0;
+}
+
 export const fmt = (v) =>
-  (parseFloat(v) || 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  parseMoney(v).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
 export function localBusinessDate(cutoffHour = 4) {
   const now = new Date();
-  // Convert to America/Chicago wall clock
   const parts = new Intl.DateTimeFormat("en-CA", {
     timeZone: "America/Chicago",
     year: "numeric",
@@ -31,8 +38,14 @@ export function calcEntry(entry) {
   if (entry.slash_mode === "dual_pack") {
     const frontEnd = entry.close_val ?? entry.shift1_val;
     const backEnd = entry.back_close_val;
-    const frontSold = frontEnd != null && entry.open_val != null ? Math.max(0, frontEnd >= entry.open_val ? frontEnd - entry.open_val : maxC - entry.open_val + frontEnd) : 0;
-    const backSold = backEnd != null && entry.back_open_val != null ? Math.max(0, backEnd >= entry.back_open_val ? backEnd - entry.back_open_val : maxC - entry.back_open_val + backEnd) : 0;
+    const frontSold =
+      frontEnd != null && entry.open_val != null
+        ? Math.max(0, frontEnd >= entry.open_val ? frontEnd - entry.open_val : maxC - entry.open_val + frontEnd)
+        : 0;
+    const backSold =
+      backEnd != null && entry.back_open_val != null
+        ? Math.max(0, backEnd >= entry.back_open_val ? backEnd - entry.back_open_val : maxC - entry.back_open_val + backEnd)
+        : 0;
     const sold = frontSold + backSold;
     return { ...entry, sold, total: Math.round(sold * val * 100) / 100 };
   }
@@ -50,11 +63,11 @@ export function calcEntry(entry) {
 }
 
 export function calcCloseout(f) {
-  const n = (v) => parseFloat(v) || 0;
+  const n = parseMoney;
   const totalCreditCard = Math.round((n(f.pos_credit_debit) + n(f.offer_tenders_total) + n(f.gas_outside_cc)) * 100) / 100;
   const totalBusiness = Math.round(
     (n(f.taxable_sales) + n(f.non_tax_sales) + n(f.lotto_net_sales) + n(f.scratch_lottery_sales) + n(f.gas_tank_sales) + n(f.sales_tax)) * 100
   ) / 100;
-  const cashToDeposit = Math.round((totalBusiness - totalCreditCard - n(f.lottery_payouts)) * 100) / 100;
+  const cashToDeposit = Math.round((totalBusiness - totalCreditCard - n(f.lottery_payouts) - n(f.vendor_cash_paid_out)) * 100) / 100;
   return { totalCreditCard, totalBusiness, cashToDeposit };
 }

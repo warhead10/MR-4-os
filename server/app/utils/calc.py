@@ -95,6 +95,7 @@ def calc_closeout(
     offer_tenders_total: float,
     gas_outside_cc: float,
     lottery_payouts: float,
+    vendor_cash_paid_out: float = 0.0,
 ) -> dict[str, float]:
     """Locked Mr4 Mart OS closeout calculation (zero double-counting)."""
     total_lottery = r2(scratch_lottery_sales + lotto_net_sales)
@@ -107,7 +108,7 @@ def calc_closeout(
         + gas_tank_sales
         + sales_tax
     )
-    cash_to_deposit = r2(total_business - total_credit_card - lottery_payouts)
+    cash_to_deposit = r2(total_business - total_credit_card - lottery_payouts - vendor_cash_paid_out)
     return {
         "total_lottery_and_lotto": total_lottery,
         "total_credit_card": total_credit_card,

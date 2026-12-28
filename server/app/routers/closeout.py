@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
@@ -12,6 +12,7 @@ from app.db import get_db, utc_now_iso
 from app.events import bus
 from app.services.rollover_check import verify_rollovers_for_date
 from app.utils.calc import calc_closeout, r2
+from app.utils.dates import validate_business_date
 
 router = APIRouter(prefix="/api/closeout", tags=["closeout"])
 
@@ -37,7 +38,7 @@ class LotteryEntryIn(BaseModel):
 
 class CloseoutSaveIn(BaseModel):
     business_date: str
-    status: str = "saved"  # 'draft' | 'saved'
+    status: Literal["draft", "saved"] = "saved"
     taxable_sales: float = 0.0
     non_tax_sales: float = 0.0
     lotto_net_sales: float = 0.0
@@ -56,6 +57,13 @@ class CloseoutSaveIn(BaseModel):
 
 class LegacyRecordIn(BaseModel):
     records: list[dict[str, Any]]
+
+
+def _require_valid_date(raw: str) -> str:
+    try:
+        return validate_business_date(raw)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 def _can_edit_record(rec: dict[str, Any], user: dict[str, Any]) -> bool:
@@ -86,17 +94,18 @@ def list_records(limit: int = 60, _: dict = Depends(get_current_user)) -> list[d
 
 @router.get("/records/{business_date}")
 def get_record(business_date: str, user: dict = Depends(get_current_user)) -> dict:
+    bdate = _require_valid_date(business_date)
     with get_db() as conn:
-        rec = conn.execute("SELECT * FROM daily_records WHERE business_date = ?", (business_date,)).fetchone()
+        rec = conn.execute("SELECT * FROM daily_records WHERE business_date = ?", (bdate,)).fetchone()
         if not rec:
             raise HTTPException(status_code=404, detail="No closeout record for that date")
         entries = conn.execute(
             "SELECT * FROM lottery_entries WHERE record_id = ? ORDER BY slot_no ASC",
             (rec["id"],),
         ).fetchall()
-        terminal = conn.execute("SELECT * FROM terminal_summaries WHERE business_date = ?", (business_date,)).fetchone()
-        gas = conn.execute("SELECT * FROM gas_reports WHERE business_date = ?", (business_date,)).fetchone()
-        pos = conn.execute("SELECT * FROM pos_reports WHERE business_date = ?", (business_date,)).fetchone()
+        terminal = conn.execute("SELECT * FROM terminal_summaries WHERE business_date = ?", (bdate,)).fetchone()
+        gas = conn.execute("SELECT * FROM gas_reports WHERE business_date = ?", (bdate,)).fetchone()
+        pos = conn.execute("SELECT * FROM pos_reports WHERE business_date = ?", (bdate,)).fetchone()
     rec_d = dict(rec)
     rec_d["can_edit"] = _can_edit_record(rec_d, user)
     parsed_entries = []
@@ -115,6 +124,7 @@ def get_record(business_date: str, user: dict = Depends(get_current_user)) -> di
 
 @router.post("/save")
 def save_closeout(body: CloseoutSaveIn, user: dict = Depends(get_current_user)) -> dict:
+    bdate = _require_valid_date(body.business_date)
     now = utc_now_iso()
     scratch_total = (
         r2(sum(e.total for e in body.entries)) if body.entries else r2(body.scratch_lottery_sales)
@@ -130,22 +140,31 @@ def save_closeout(body: CloseoutSaveIn, user: dict = Depends(get_current_user)) 
         offer_tenders_total=body.offer_tenders_total,
         gas_outside_cc=body.gas_outside_cc,
         lottery_payouts=body.lottery_payouts,
+        vendor_cash_paid_out=body.vendor_cash_paid_out,
     )
-    final_status = "saved" if body.status == "saved" else "draft"
 
     with get_db() as conn:
         existing = conn.execute(
-            "SELECT * FROM daily_records WHERE business_date = ?", (body.business_date,)
+            "SELECT * FROM daily_records WHERE business_date = ?", (bdate,)
         ).fetchone()
-        if existing and not _can_edit_record(dict(existing), user):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="This record is locked (>24h old). Ask an Owner to edit it.",
-            )
-
-        saved_at = now if final_status == "saved" else (existing["saved_at"] if existing else None)
         if existing:
-            rec_id = int(existing["id"])
+            ex_d = dict(existing)
+            if not _can_edit_record(ex_d, user):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="This record is locked (>24h old). Ask an Owner to edit it.",
+                )
+            # Staff CANNOT revert a saved record back to draft to bypass the 24h lock!
+            if user["role"] != "owner" and ex_d["status"] == "saved" and body.status == "draft":
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Staff cannot revert a saved record back to draft.",
+                )
+            final_status = body.status
+            # Preserve original saved_at so editing NEVER resets the 24-hour staff lock!
+            saved_at = ex_d["saved_at"] or (now if final_status == "saved" else None)
+
+            rec_id = int(ex_d["id"])
             conn.execute(
                 """UPDATE daily_records SET
                    status=?, taxable_sales=?, non_tax_sales=?, lotto_net_sales=?, scratch_lottery_sales=?,
@@ -164,6 +183,8 @@ def save_closeout(body: CloseoutSaveIn, user: dict = Depends(get_current_user)) 
             if body.entries:
                 conn.execute("DELETE FROM lottery_entries WHERE record_id = ?", (rec_id,))
         else:
+            final_status = body.status
+            saved_at = now if final_status == "saved" else None
             cur = conn.execute(
                 """INSERT INTO daily_records
                    (business_date, status, taxable_sales, non_tax_sales, lotto_net_sales, scratch_lottery_sales,
@@ -172,7 +193,7 @@ def save_closeout(body: CloseoutSaveIn, user: dict = Depends(get_current_user)) 
                     total_business, cash_to_deposit, notes, saved_at, version, updated_at, updated_by)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)""",
                 (
-                    body.business_date, final_status, r2(body.taxable_sales), r2(body.non_tax_sales),
+                    bdate, final_status, r2(body.taxable_sales), r2(body.non_tax_sales),
                     r2(body.lotto_net_sales), scratch_total, r2(body.gas_tank_sales), r2(body.sales_tax),
                     r2(body.pos_credit_debit), r2(body.offer_tenders_total), r2(body.gas_outside_cc),
                     computed["total_credit_card"], r2(body.lottery_payouts), r2(body.vendor_cash_paid_out),
@@ -197,19 +218,21 @@ def save_closeout(body: CloseoutSaveIn, user: dict = Depends(get_current_user)) 
                 ),
             )
         saved_rec = dict(conn.execute("SELECT * FROM daily_records WHERE id = ?", (rec_id,)).fetchone())
+        saved_rec["can_edit"] = _can_edit_record(saved_rec, user)
 
-    bus.publish("closeout_updated", {"business_date": body.business_date, "status": final_status})
+    bus.publish("closeout_updated", {"business_date": bdate, "status": final_status, "by": user["username"]})
     return saved_rec
 
 
 @router.delete("/records/{business_date}")
 def delete_record(business_date: str, _: dict = Depends(require_owner)) -> dict:
+    bdate = _require_valid_date(business_date)
     with get_db() as conn:
-        cur = conn.execute("DELETE FROM daily_records WHERE business_date = ?", (business_date,))
+        cur = conn.execute("DELETE FROM daily_records WHERE business_date = ?", (bdate,))
         if cur.rowcount == 0:
             raise HTTPException(status_code=404, detail="Record not found")
-    bus.publish("closeout_deleted", {"business_date": business_date})
-    return {"deleted": business_date}
+    bus.publish("closeout_deleted", {"business_date": bdate})
+    return {"deleted": bdate}
 
 
 @router.post("/reconcile/{business_date}")
@@ -218,7 +241,8 @@ def reconcile_rollovers(
     entries: list[LotteryEntryIn],
     _: dict = Depends(get_current_user),
 ) -> dict:
-    return verify_rollovers_for_date(business_date, [e.model_dump() for e in entries])
+    bdate = _require_valid_date(business_date)
+    return verify_rollovers_for_date(bdate, [e.model_dump() for e in entries])
 
 
 @router.post("/import-legacy")
@@ -229,8 +253,9 @@ def import_legacy_records(body: LegacyRecordIn, user: dict = Depends(require_own
     now = utc_now_iso()
     with get_db() as conn:
         for r in body.records:
-            bdate = str(r.get("date") or "").strip()
-            if not bdate:
+            try:
+                bdate = validate_business_date(str(r.get("date") or ""))
+            except ValueError:
                 skipped += 1
                 continue
             exists = conn.execute("SELECT id FROM daily_records WHERE business_date = ?", (bdate,)).fetchone()

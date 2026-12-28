@@ -1,0 +1,41 @@
+# Secrets & local keys (NEVER commit!)
+.env
+.env.*
+!.env.example
+.secrets/
+secrets/
+*.pem
+*.key
+*.p12
+*APIKEY*
+id_ed25519*
+id_rsa*
+git
+git.pub
+
+# Python virtualenvs & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Runtime database, media & backups
+data/
+server/data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite*
+
+# Node / frontend dependencies (static build IS allowed if prebuilt)
+node_modules/
+web/node_modules/
+.npm/
+
+# Logs & OS junk
+*.log
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

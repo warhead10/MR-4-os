@@ -1,16 +1,16 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { apiFetch, downloadPrintableSheetPDF, saveCloseout, uploadOCR } from "../lib/api";
-import { calcCloseout, calcEntry, fmt, localBusinessDate } from "../lib/calc";
+import { calcCloseout, calcEntry, fmt, localBusinessDate, parseMoney } from "../lib/calc";
 import { compressForUpload } from "../lib/compress";
 
 const DOC_CARDS = [
-  { key: "lottery_sheet", label: "Lottery Sheet", hint: "Handwritten 1–80", multi: false },
-  { key: "terminal_summary", label: "Lotto Summary", hint: "Thermal tape", multi: false },
-  { key: "activated_packs", label: "Activated Packs", hint: "Weekly report", multi: false },
-  { key: "gas_report", label: "Gas Report", hint: "1–3 photos", multi: true },
-  { key: "pos_report", label: "POS Report", hint: "1–2 photos", multi: true },
-  { key: "lottery_inventory", label: "Lotto Inventory", hint: "3WK/ACT/CON/ORD", multi: false },
-  { key: "cigarette_fill", label: "Cigs Fill Sheet", hint: "Daily cartons", multi: false },
+  { key: "lottery_sheet", icon: "🎟️", label: "Lottery Sheet", hint: "Handwritten 1–80", multi: false },
+  { key: "terminal_summary", icon: "🧾", label: "Lotto Summary", hint: "Thermal tape", multi: false },
+  { key: "activated_packs", icon: "📦", label: "Activated Packs", hint: "Weekly report", multi: false },
+  { key: "gas_report", icon: "⛽", label: "Gas Report", hint: "1–3 photos", multi: true },
+  { key: "pos_report", icon: "💳", label: "POS Report", hint: "1–2 photos", multi: true },
+  { key: "lottery_inventory", icon: "📊", label: "Lotto Inventory", hint: "3WK/ACT/CON/ORD", multi: false },
+  { key: "cigarette_fill", icon: "🚬", label: "Cigs Fill Sheet", hint: "Daily cartons", multi: false },
 ];
 
 const EMPTY_FORM = {
@@ -34,9 +34,15 @@ export default function DailyView({ syncTick, onNotify }) {
   const [entries, setEntries] = useState([]);
   const [overrides, setOverrides] = useState([]);
   const [form, setForm] = useState(EMPTY_FORM);
+  const [recordMeta, setRecordMeta] = useState(null);
   const [reconcile, setReconcile] = useState(null);
   const [uploading, setUploading] = useState("");
   const [saving, setSaving] = useState(false);
+  const [dirty, setDirty] = useState(false);
+  const [remoteStale, setRemoteStale] = useState(false);
+  const [photoModal, setPhotoModal] = useState(null);
+  const dirtyRef = useRef(false);
+  dirtyRef.current = dirty;
 
   const loadJobs = useCallback(async () => {
     try {
@@ -45,10 +51,16 @@ export default function DailyView({ syncTick, onNotify }) {
     } catch {}
   }, [date]);
 
-  const loadRecord = useCallback(async () => {
+  const loadRecord = useCallback(async (force = false) => {
+    if (!force && dirtyRef.current) {
+      // NEVER wipe unsaved form or lottery rows on live SSE updates!
+      setRemoteStale(true);
+      return;
+    }
     try {
       const data = await apiFetch(`/api/closeout/records/${encodeURIComponent(date)}`);
       const r = data.record;
+      setRecordMeta({ status: r.status, can_edit: r.can_edit, saved_at: r.saved_at, version: r.version });
       setForm({
         taxable_sales: r.taxable_sales ?? "",
         non_tax_sales: r.non_tax_sales ?? "",
@@ -65,16 +77,28 @@ export default function DailyView({ syncTick, onNotify }) {
       });
       setEntries((data.lottery_entries || []).map(calcEntry));
     } catch {
-      // Fresh day
+      setRecordMeta(null);
       setForm(EMPTY_FORM);
       setEntries([]);
     }
+    setDirty(false);
+    setRemoteStale(false);
   }, [date]);
 
+  // Changing date resets cleanly
   useEffect(() => {
+    setDirty(false);
+    setRemoteStale(false);
     loadJobs();
-    loadRecord();
-  }, [loadJobs, loadRecord, syncTick]);
+    loadRecord(true);
+  }, [date, loadJobs, loadRecord]);
+
+  // SSE ticks refresh OCR queue always, and only reload form if NOT dirty
+  useEffect(() => {
+    if (syncTick === 0) return;
+    loadJobs();
+    loadRecord(false);
+  }, [syncTick, loadJobs, loadRecord]);
 
   const scratchTotal = useMemo(
     () => Math.round(entries.reduce((s, e) => s + Number(e.total || 0), 0) * 100) / 100,
@@ -86,6 +110,13 @@ export default function DailyView({ syncTick, onNotify }) {
     [form, scratchTotal]
   );
 
+  const locked = recordMeta && recordMeta.can_edit === false;
+
+  const setField = (key, value) => {
+    setDirty(true);
+    setForm((prev) => ({ ...prev, [key]: value }));
+  };
+
   const handleUpload = async (docType, fileList) => {
     const rawFiles = Array.from(fileList || []);
     if (!rawFiles.length) return;
@@ -93,7 +124,7 @@ export default function DailyView({ syncTick, onNotify }) {
     try {
       const compressed = await Promise.all(rawFiles.map((f) => compressForUpload(f)));
       const res = await uploadOCR(docType, date, compressed);
-      onNotify(res.queued_offline ? "Offline — photo saved & will retry automatically (every 2m)." : `Queued ${docType} for OCR (#${res.job_id})`);
+      onNotify(res.queued_offline ? "Offline — photo saved & queued (retries every 2m)." : `Queued ${docType} (#${res.job_id})`);
       await loadJobs();
     } catch (err) {
       onNotify(`Upload failed: ${err.message}`, true);
@@ -105,6 +136,7 @@ export default function DailyView({ syncTick, onNotify }) {
   const applyJob = (job) => {
     const p = job.parsed;
     if (!p) return;
+    setDirty(true);
     if (job.doc_type === "lottery_sheet") {
       setEntries((p.entries || []).map(calcEntry));
       setOverrides(p.value_overrides || []);
@@ -137,14 +169,24 @@ export default function DailyView({ syncTick, onNotify }) {
       const sum = p.vendor_paid_outs.reduce((s, v) => s + Number(v.amount || 0), 0);
       const note = p.vendor_paid_outs.map((v) => `${v.vendor} $${v.amount}${v.source ? ` (${v.source})` : ""}`).join(", ");
       setForm((prev) => ({ ...prev, vendor_cash_paid_out: sum, vendor_paid_out_note: note }));
-      onNotify(`Loaded ${p.total_cartons || 0} cig cartons & paid-out note: ${note}`);
+      onNotify(`Loaded ${p.total_cartons || 0} cig cartons & paid-out note.`);
     } else {
       onNotify(`Stored ${job.doc_type} data in server history.`);
     }
   };
 
   const updateRow = (idx, patch) => {
-    setEntries((prev) => prev.map((e, i) => (i === idx ? calcEntry({ ...e, ...patch }) : e)));
+    setDirty(true);
+    setEntries((prev) =>
+      prev.map((e, i) => {
+        if (i !== idx) return e;
+        // Clear stale pack_size_used whenever user changes $ value!
+        const cleanPatch = patch.value !== undefined && patch.value !== e.value
+          ? { ...patch, pack_size_used: null, game_no: null }
+          : patch;
+        return calcEntry({ ...e, ...cleanPatch });
+      })
+    );
   };
 
   const resolveSlash = (idx, mode) => {
@@ -195,29 +237,36 @@ export default function DailyView({ syncTick, onNotify }) {
     }
   };
 
-  const handleSave = async () => {
+  const handleSave = async (saveStatus = "saved") => {
     setSaving(true);
     try {
       const payload = {
         business_date: date,
-        status: "saved",
-        taxable_sales: Number(form.taxable_sales || 0),
-        non_tax_sales: Number(form.non_tax_sales || 0),
-        lotto_net_sales: Number(form.lotto_net_sales || 0),
+        status: saveStatus,
+        taxable_sales: parseMoney(form.taxable_sales),
+        non_tax_sales: parseMoney(form.non_tax_sales),
+        lotto_net_sales: parseMoney(form.lotto_net_sales),
         scratch_lottery_sales: scratchTotal,
-        gas_tank_sales: Number(form.gas_tank_sales || 0),
-        sales_tax: Number(form.sales_tax || 0),
-        pos_credit_debit: Number(form.pos_credit_debit || 0),
-        offer_tenders_total: Number(form.offer_tenders_total || 0),
-        gas_outside_cc: Number(form.gas_outside_cc || 0),
-        lottery_payouts: Number(form.lottery_payouts || 0),
-        vendor_cash_paid_out: Number(form.vendor_cash_paid_out || 0),
+        gas_tank_sales: parseMoney(form.gas_tank_sales),
+        sales_tax: parseMoney(form.sales_tax),
+        pos_credit_debit: parseMoney(form.pos_credit_debit),
+        offer_tenders_total: parseMoney(form.offer_tenders_total),
+        gas_outside_cc: parseMoney(form.gas_outside_cc),
+        lottery_payouts: parseMoney(form.lottery_payouts),
+        vendor_cash_paid_out: parseMoney(form.vendor_cash_paid_out),
         vendor_paid_out_note: form.vendor_paid_out_note || null,
         notes: form.notes || null,
         entries,
       };
       const res = await saveCloseout(payload);
-      onNotify(res.queued_offline ? "Offline — closeout saved locally & will sync automatically." : `Saved ${date} closeout!`);
+      if (res.queued_offline) {
+        onNotify("Server unreachable — saved locally & queued for auto-sync.");
+      } else {
+        setRecordMeta({ status: res.status, can_edit: res.can_edit, saved_at: res.saved_at, version: res.version });
+        setDirty(false);
+        setRemoteStale(false);
+        onNotify(saveStatus === "draft" ? `Draft saved for ${date}.` : `Saved ${date} closeout!`);
+      }
     } catch (err) {
       onNotify(`Save failed: ${err.message}`, true);
     } finally {
@@ -227,27 +276,47 @@ export default function DailyView({ syncTick, onNotify }) {
 
   return (
     <div>
-      <div className="card" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
+      {/* Sticky Day Header */}
+      <div className="card" style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
         <div>
-          <div style={{ fontSize: 11, color: "var(--muted)" }}>BUSINESS DATE (CT)</div>
-          <input className="input" type="date" value={date} onChange={(e) => setDate(e.target.value)} style={{ width: 170, marginTop: 4 }} />
+          <div className="field-label" style={{ marginBottom: 4 }}>Business Date (Central Time)</div>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <input className="input mono" type="date" value={date} onChange={(e) => setDate(e.target.value)} style={{ width: 170 }} />
+            {recordMeta && (
+              <span className={`badge ${locked ? "badge-err" : recordMeta.status === "saved" ? "badge-ok" : "badge-warn"}`}>
+                {locked ? "Locked (>24h)" : recordMeta.status}
+              </span>
+            )}
+            {dirty && <span className="badge badge-warn">Unsaved edits</span>}
+          </div>
         </div>
         <div style={{ textAlign: "right" }}>
-          <div style={{ fontSize: 11, color: "var(--muted)" }}>CASH TO DEPOSIT</div>
-          <div style={{ fontSize: 26, fontWeight: 700, color: totals.cashToDeposit >= 0 ? "var(--green)" : "var(--red)" }}>
+          <div className="kpi-label" style={{ color: "var(--muted)" }}>Cash To Deposit</div>
+          <div className="mono" style={{ fontSize: 28, fontWeight: 700, color: totals.cashToDeposit >= 0 ? "var(--green)" : "var(--red)" }}>
             ${fmt(totals.cashToDeposit)}
           </div>
         </div>
       </div>
 
+      {/* Non-destructive remote update notice */}
+      {remoteStale && (
+        <div className="card" style={{ background: "var(--warn-bg)", borderColor: "var(--accent)", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
+          <span style={{ fontSize: 12, color: "var(--accent)" }}>Another device updated {date}. Your unsaved edits were kept safe.</span>
+          <button className="btn btn-accent btn-sm" onClick={() => loadRecord(true)}>Reload Server Copy</button>
+        </div>
+      )}
+
       {/* Photo Upload Grid */}
       <div className="card">
-        <div style={{ fontSize: 11, color: "var(--accent)", marginBottom: 10, fontWeight: 700 }}>UPLOAD DAILY PHOTOS (AUTO-QUEUED TO SWEETCHILLI)</div>
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(150px, 1fr))", gap: 8 }}>
+        <div className="section-title">1. Upload Daily Photos</div>
+        <div className="upload-grid">
           {DOC_CARDS.map((c) => (
-            <label key={c.key} className="btn btn-ghost" style={{ display: "block", textAlign: "left", padding: 10 }}>
-              <div style={{ fontSize: 12, color: "var(--text)" }}>{uploading === c.key ? "Uploading…" : c.label}</div>
-              <div style={{ fontSize: 10, color: "var(--muted)", marginTop: 2 }}>{c.hint}</div>
+            <label key={c.key} className="upload-tile">
+              <div style={{ fontSize: 17 }}>{c.icon}</div>
+              <div style={{ fontSize: 12.5, fontWeight: 600, color: "var(--text)" }}>
+                {uploading === c.key ? "Compressing…" : c.label}
+              </div>
+              <div style={{ fontSize: 10.5, color: "var(--muted)" }}>{c.hint}</div>
               <input
                 type="file"
                 accept="image/*"
@@ -260,29 +329,36 @@ export default function DailyView({ syncTick, onNotify }) {
         </div>
       </div>
 
-      {/* OCR Queue */}
+      {/* OCR Queue with Side-by-Side Photo Viewer */}
       {jobs.length > 0 && (
         <div className="card">
-          <div style={{ fontSize: 11, color: "var(--accent)", marginBottom: 8, fontWeight: 700 }}>OCR QUEUE ({jobs.length})</div>
+          <div className="section-title">2. OCR Queue ({jobs.length})</div>
           {jobs.map((j) => (
-            <div key={j.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, padding: "7px 0", borderBottom: "1px solid var(--border)" }}>
-              <div>
-                <div style={{ fontSize: 12 }}>
-                  <strong>{j.doc_type}</strong>{" "}
+            <div key={j.id} style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 8, padding: "9px 0", borderBottom: "1px solid var(--border)" }}>
+              <div style={{ minWidth: 180, flex: 1 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", fontSize: 13 }}>
+                  <strong>{j.doc_type}</strong>
                   <span className={`badge ${j.status === "completed" ? "badge-ok" : j.status === "failed" ? "badge-err" : "badge-warn"}`}>
                     {j.status}
                   </span>
-                  {j.checksum_ok === true && <span className="badge badge-ok" style={{ marginLeft: 4 }}>checksum OK</span>}
-                  {j.checksum_ok === false && <span className="badge badge-err" style={{ marginLeft: 4 }}>check math</span>}
+                  {j.checksum_ok === true && <span className="badge badge-ok">Checksum OK</span>}
+                  {j.checksum_ok === false && <span className="badge badge-err">Check math</span>}
                 </div>
-                {j.warnings?.length > 0 && <div style={{ fontSize: 10, color: "var(--accent)", marginTop: 2 }}>{j.warnings[0]}</div>}
-                {j.error && <div style={{ fontSize: 10, color: "var(--red)", marginTop: 2 }}>{j.error}</div>}
+                {j.warnings?.length > 0 && <div style={{ fontSize: 11, color: "var(--accent)", marginTop: 3 }}>{j.warnings[0]}</div>}
+                {j.error && <div style={{ fontSize: 11, color: "var(--red)", marginTop: 3 }}>{j.error}</div>}
               </div>
-              {j.parsed && (
-                <button className="btn btn-accent" style={{ padding: "6px 10px", fontSize: 11 }} onClick={() => applyJob(j)}>
-                  USE
-                </button>
-              )}
+              <div style={{ display: "flex", gap: 6 }}>
+                {j.media_urls?.length > 0 && (
+                  <button className="btn btn-ghost btn-sm" onClick={() => setPhotoModal({ job: j, idx: 0 })}>
+                    Photo{j.media_urls.length > 1 ? ` (${j.media_urls.length})` : ""}
+                  </button>
+                )}
+                {j.parsed && !locked && (
+                  <button className="btn btn-accent btn-sm" onClick={() => applyJob(j)}>
+                    Use Data
+                  </button>
+                )}
+              </div>
             </div>
           ))}
         </div>
@@ -291,11 +367,11 @@ export default function DailyView({ syncTick, onNotify }) {
       {/* Override Banner + Printable Sheet */}
       {overrides.length > 0 && (
         <div className="card" style={{ background: "var(--warn-bg)", borderColor: "var(--accent)" }}>
-          <div style={{ fontSize: 12, color: "var(--accent)", marginBottom: 8 }}>
-            {overrides.length} crossed-out Value change(s) detected: {overrides.map((o) => `#${o.slot_no} ($${o.old_value}→$${o.new_value})`).join(", ")}
+          <div style={{ fontSize: 12.5, color: "var(--accent)", marginBottom: 10 }}>
+            <strong>{overrides.length}</strong> crossed-out Value change(s) detected: {overrides.map((o) => `#${o.slot_no} ($${o.old_value}→$${o.new_value})`).join(", ")}
           </div>
-          <button className="btn btn-accent" onClick={applyOverridesAndPrint}>
-            UPDATE SLOTS & DOWNLOAD CLEAN SHEET PDF
+          <button className="btn btn-accent btn-sm" onClick={applyOverridesAndPrint}>
+            Update Slots &amp; Download Clean Sheet PDF
           </button>
         </div>
       )}
@@ -303,20 +379,18 @@ export default function DailyView({ syncTick, onNotify }) {
       {/* Lottery Sheet Review */}
       {entries.length > 0 && (
         <div className="card">
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
-            <div style={{ fontSize: 11, color: "var(--accent)", fontWeight: 700 }}>
-              LOTTERY REVIEW — SCRATCH TOTAL: <span style={{ color: "var(--green)" }}>${fmt(scratchTotal)}</span>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 10, flexWrap: "wrap" }}>
+            <div className="section-title" style={{ marginBottom: 0 }}>
+              3. Lottery Sheet — <span style={{ color: "var(--green)" }}>${fmt(scratchTotal)}</span>
             </div>
-            <button className="btn btn-ghost" style={{ padding: "5px 10px", fontSize: 11 }} onClick={runRolloverCheck}>
-              VERIFY ROLLOVERS
-            </button>
+            <button className="btn btn-ghost btn-sm" onClick={runRolloverCheck}>Verify Rollovers</button>
           </div>
           {reconcile && (
-            <div style={{ marginBottom: 8, fontSize: 11 }}>
+            <div style={{ marginBottom: 10, fontSize: 12 }}>
               <span className={`badge ${reconcile.verified ? "badge-ok" : "badge-warn"}`}>
                 {reconcile.verified ? "Rollovers match Activated Packs" : `${reconcile.activated_count} activated vs ${reconcile.transition_count} sheet transitions`}
               </span>
-              {reconcile.mismatches?.map((m, i) => <div key={i} style={{ color: "var(--accent)", marginTop: 3 }}>• {m}</div>)}
+              {reconcile.mismatches?.map((m, i) => <div key={i} style={{ color: "var(--accent)", marginTop: 4 }}>• {m}</div>)}
             </div>
           )}
           <div style={{ overflowX: "auto" }}>
@@ -331,21 +405,21 @@ export default function DailyView({ syncTick, onNotify }) {
                   return (
                     <tr key={e.slot_no} style={{ background: needsSlash ? "var(--warn-bg)" : undefined }}>
                       <td style={{ textAlign: "center" }}>{e.slot_no}</td>
-                      <td><input className="input" style={{ width: 48, padding: 4, textAlign: "center" }} inputMode="numeric" value={e.value} onChange={(ev) => updateRow(idx, { value: Number(ev.target.value) || 0 })} /></td>
-                      <td><input className="input" style={{ width: 44, padding: 4, textAlign: "center" }} inputMode="numeric" value={e.open_val ?? ""} onChange={(ev) => updateRow(idx, { open_val: ev.target.value === "" ? null : Number(ev.target.value) })} /></td>
-                      <td><input className="input" style={{ width: 44, padding: 4, textAlign: "center" }} inputMode="numeric" value={e.shift1_val ?? ""} onChange={(ev) => updateRow(idx, { shift1_val: ev.target.value === "" ? null : Number(ev.target.value) })} /></td>
+                      <td><input className="input mono" disabled={locked} style={{ width: 52, padding: 5, textAlign: "center" }} inputMode="numeric" value={e.value} onChange={(ev) => updateRow(idx, { value: Number(ev.target.value) || 0 })} /></td>
+                      <td><input className="input mono" disabled={locked} style={{ width: 48, padding: 5, textAlign: "center" }} inputMode="numeric" value={e.open_val ?? ""} onChange={(ev) => updateRow(idx, { open_val: ev.target.value === "" ? null : Number(ev.target.value) })} /></td>
+                      <td><input className="input mono" disabled={locked} style={{ width: 48, padding: 5, textAlign: "center" }} inputMode="numeric" value={e.shift1_val ?? ""} onChange={(ev) => updateRow(idx, { shift1_val: ev.target.value === "" ? null : Number(ev.target.value) })} /></td>
                       <td>
                         {needsSlash ? (
-                          <div style={{ display: "flex", gap: 3, alignItems: "center" }}>
-                            <span style={{ fontSize: 10, color: "var(--accent)" }}>{e.raw_close}</span>
-                            <button className="btn btn-ghost" style={{ padding: "2px 5px", fontSize: 9 }} onClick={() => resolveSlash(idx, "correction")}>Fix</button>
-                            <button className="btn btn-accent" style={{ padding: "2px 5px", fontSize: 9 }} onClick={() => resolveSlash(idx, "dual_pack")}>Dual</button>
+                          <div style={{ display: "flex", gap: 4, alignItems: "center", justifyContent: "center" }}>
+                            <span style={{ fontSize: 11, color: "var(--accent)" }}>{e.raw_close}</span>
+                            <button className="btn btn-ghost btn-sm" style={{ padding: "2px 6px", fontSize: 10 }} onClick={() => resolveSlash(idx, "correction")}>Fix</button>
+                            <button className="btn btn-accent btn-sm" style={{ padding: "2px 6px", fontSize: 10 }} onClick={() => resolveSlash(idx, "dual_pack")}>Dual</button>
                           </div>
                         ) : (
-                          <input className="input" style={{ width: 44, padding: 4, textAlign: "center" }} inputMode="numeric" value={e.close_val ?? ""} onChange={(ev) => updateRow(idx, { close_val: ev.target.value === "" ? null : Number(ev.target.value) })} />
+                          <input className="input mono" disabled={locked} style={{ width: 48, padding: 5, textAlign: "center" }} inputMode="numeric" value={e.close_val ?? ""} onChange={(ev) => updateRow(idx, { close_val: ev.target.value === "" ? null : Number(ev.target.value) })} />
                         )}
                       </td>
-                      <td><input className="input" style={{ width: 38, padding: 4, textAlign: "center" }} inputMode="numeric" value={e.packs_activated || 0} onChange={(ev) => updateRow(idx, { packs_activated: Number(ev.target.value) || 0 })} /></td>
+                      <td><input className="input mono" disabled={locked} style={{ width: 42, padding: 5, textAlign: "center" }} inputMode="numeric" value={e.packs_activated || 0} onChange={(ev) => updateRow(idx, { packs_activated: Number(ev.target.value) || 0 })} /></td>
                       <td style={{ textAlign: "center" }}>{e.sold}{is3Warn ? " ⚠" : ""}</td>
                       <td style={{ textAlign: "right", color: e.total > 0 ? "var(--green)" : "var(--muted)" }}>${fmt(e.total)}</td>
                     </tr>
@@ -359,50 +433,96 @@ export default function DailyView({ syncTick, onNotify }) {
 
       {/* Closeout Form */}
       <div className="card">
-        <div style={{ fontSize: 11, color: "var(--accent)", marginBottom: 10, fontWeight: 700 }}>DAILY CLOSEOUT</div>
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+        <div className="section-title">4. Daily Closeout</div>
+        <div className="form-grid">
           {[
             ["taxable_sales", "Taxable Sales (POS)"],
-            ["non_tax_sales", "Non-Tax Dept ONLY ($123)"],
+            ["non_tax_sales", "Non-Tax Dept ONLY"],
             ["lotto_net_sales", "Lotto Net Sales (Terminal)"],
             ["gas_tank_sales", "Gas Tank Total"],
             ["sales_tax", "Sales Tax (POS)"],
-            ["pos_credit_debit", "POS Credit/Debit"],
+            ["pos_credit_debit", "POS Credit / Debit"],
             ["offer_tenders_total", "Offers (altri/loyal/alpvd)"],
             ["gas_outside_cc", "Gas Outside CC"],
             ["lottery_payouts", "Lottery Payouts + Credits"],
-            ["vendor_cash_paid_out", "Vendor Cash Paid Out (opt)"],
+            ["vendor_cash_paid_out", "Vendor Cash Paid Out (opt, −)"],
           ].map(([key, label]) => (
-            <label key={key} style={{ display: "grid", gap: 3 }}>
-              <span style={{ fontSize: 10, color: "var(--dim)" }}>{label}</span>
+            <label key={key}>
+              <span className="field-label">{label}</span>
               <input
-                className="input"
+                className="input mono"
+                disabled={locked}
                 inputMode="decimal"
                 placeholder="0.00"
                 value={form[key]}
-                onChange={(e) => setForm((prev) => ({ ...prev, [key]: e.target.value }))}
+                onChange={(e) => setField(key, e.target.value)}
               />
             </label>
           ))}
         </div>
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 8, marginTop: 12 }}>
-          <div style={{ background: "var(--blue-bg)", padding: 10, borderRadius: 8 }}>
-            <div style={{ fontSize: 10, color: "var(--blue-text)" }}>TOTAL BUSINESS</div>
-            <div style={{ fontSize: 16, fontWeight: 700, color: "var(--blue-text)" }}>${fmt(totals.totalBusiness)}</div>
+
+        <div className="kpi-grid">
+          <div className="kpi" style={{ background: "var(--blue-bg)" }}>
+            <div className="kpi-label" style={{ color: "var(--blue-text)" }}>Total Business</div>
+            <div className="kpi-value" style={{ color: "var(--blue-text)" }}>${fmt(totals.totalBusiness)}</div>
           </div>
-          <div style={{ background: "var(--red-bg)", padding: 10, borderRadius: 8 }}>
-            <div style={{ fontSize: 10, color: "var(--red)" }}>TOTAL CC / OFFERS</div>
-            <div style={{ fontSize: 16, fontWeight: 700, color: "var(--red)" }}>−${fmt(totals.totalCreditCard)}</div>
+          <div className="kpi" style={{ background: "var(--red-bg)" }}>
+            <div className="kpi-label" style={{ color: "var(--red)" }}>Total CC / Offers</div>
+            <div className="kpi-value" style={{ color: "var(--red)" }}>−${fmt(totals.totalCreditCard)}</div>
           </div>
-          <div style={{ background: totals.cashToDeposit >= 0 ? "var(--green-bg)" : "var(--red-bg)", padding: 10, borderRadius: 8 }}>
-            <div style={{ fontSize: 10, color: totals.cashToDeposit >= 0 ? "var(--green)" : "var(--red)" }}>CASH TO DEPOSIT</div>
-            <div style={{ fontSize: 16, fontWeight: 700, color: totals.cashToDeposit >= 0 ? "var(--green)" : "var(--red)" }}>${fmt(totals.cashToDeposit)}</div>
+          <div className="kpi" style={{ background: totals.cashToDeposit >= 0 ? "var(--green-bg)" : "var(--red-bg)" }}>
+            <div className="kpi-label" style={{ color: totals.cashToDeposit >= 0 ? "var(--green)" : "var(--red)" }}>Cash To Deposit</div>
+            <div className="kpi-value" style={{ color: totals.cashToDeposit >= 0 ? "var(--green)" : "var(--red)" }}>${fmt(totals.cashToDeposit)}</div>
           </div>
         </div>
-        <button className="btn btn-green" style={{ width: "100%", marginTop: 12 }} onClick={handleSave} disabled={saving}>
-          {saving ? "SAVING…" : "SAVE DAY'S RECORD"}
-        </button>
+
+        {!locked && (
+          <div style={{ display: "flex", gap: 10, marginTop: 14 }}>
+            <button
+              className="btn btn-ghost"
+              disabled={saving || recordMeta?.status === "saved"}
+              onClick={() => handleSave("draft")}
+            >
+              Save Draft
+            </button>
+            <button className="btn btn-green" style={{ flex: 1 }} onClick={() => handleSave("saved")} disabled={saving}>
+              {saving ? "Saving…" : "Save Day's Record"}
+            </button>
+          </div>
+        )}
       </div>
+
+      {/* Authenticated Original Receipt Photo Modal */}
+      {photoModal && (
+        <div className="modal-backdrop" onClick={() => setPhotoModal(null)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+              <div style={{ fontWeight: 700, fontSize: 14 }}>
+                {photoModal.job.doc_type} — Photo {photoModal.idx + 1} / {photoModal.job.media_urls.length}
+              </div>
+              <button className="btn btn-ghost btn-sm" onClick={() => setPhotoModal(null)}>Close</button>
+            </div>
+            {photoModal.job.media_urls.length > 1 && (
+              <div style={{ display: "flex", gap: 6, marginBottom: 10 }}>
+                {photoModal.job.media_urls.map((_, i) => (
+                  <button
+                    key={i}
+                    className={`btn btn-sm ${photoModal.idx === i ? "btn-accent" : "btn-ghost"}`}
+                    onClick={() => setPhotoModal((m) => ({ ...m, idx: i }))}
+                  >
+                    Page {i + 1}
+                  </button>
+                ))}
+              </div>
+            )}
+            <img
+              src={photoModal.job.media_urls[photoModal.idx]}
+              alt="Receipt"
+              style={{ width: "100%", borderRadius: 10, border: "1px solid var(--border)" }}
+            />
+          </div>
+        </div>
+      )}
     </div>
   );
 }

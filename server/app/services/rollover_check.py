@@ -27,7 +27,6 @@ def verify_rollovers_for_date(business_date: str, entries: list[dict[str, Any]])
         or int(e.get("packs_activated") or 0) > 0
     ]
 
-    # Count-based comparison by $ Value (handles unlinked game -> slot cleanly!)
     act_by_val: dict[int, int] = {}
     for a in activations:
         v = int(a.get("game_value") or 0)
@@ -42,7 +41,12 @@ def verify_rollovers_for_date(business_date: str, entries: list[dict[str, Any]])
     all_vals = sorted(set(act_by_val.keys()) | set(trans_by_val.keys()), reverse=True)
     for v in all_vals:
         if v == 0:
-            mismatches.append(f"{act_by_val[v]} activated pack(s) have unknown $ value — lookup Game # first.")
+            a_unknown = act_by_val.get(0, 0)
+            t_unknown = trans_by_val.get(0, 0)
+            if a_unknown > 0:
+                mismatches.append(f"{a_unknown} activated pack(s) have unknown $ value — lookup Game # first.")
+            if t_unknown > 0:
+                mismatches.append(f"{t_unknown} rollover/new-pack row(s) on sheet have $0 value — enter ticket Value.")
             continue
         a_cnt = act_by_val.get(v, 0)
         t_cnt = trans_by_val.get(v, 0)

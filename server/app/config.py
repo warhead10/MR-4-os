@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import secrets
 from pathlib import Path
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -21,7 +22,7 @@ class Settings(BaseSettings):
 
     host: str = "0.0.0.0"
     port: int = 8000
-    cors_origins: list[str] = ["*"]
+    cors_origins: list[str] = []
 
     data_dir: str = "./data"
     db_path: str = ""
@@ -29,9 +30,16 @@ class Settings(BaseSettings):
     backup_dir: str = ""
     backup_keep_days: int = 30
 
-    jwt_secret: str = "change-me-generate-with-openssl-rand-hex-32"
-    jwt_expire_hours: int = 168
+    # Security
+    jwt_secret: str = ""
+    jwt_expire_hours: int = 12
+    jwt_remember_days: int = 30
+    cookie_secure: bool = False  # Set true behind HTTPS proxy (Tailscale / Cloudflare)
+    setup_token: str = ""        # Optional token required for first-time /setup-owner
+    auth_max_attempts: int = 5
+    auth_lockout_seconds: int = 300
 
+    # Ollama Local AI
     ollama_url: str = "http://127.0.0.1:11434"
     ollama_model: str = "qwen3-vl:8b"
     ollama_fallback_model: str = "qwen3-vl:4b"
@@ -41,6 +49,11 @@ class Settings(BaseSettings):
 
     tx_lottery_lookup_enabled: bool = True
     tx_lottery_base_url: str = "https://www.texaslottery.com"
+
+    def model_post_init(self, __context) -> None:
+        # Reject insecure placeholder secret by replacing with fresh CSPRNG secret in memory
+        if not self.jwt_secret or self.jwt_secret.startswith("change-me"):
+            self.jwt_secret = secrets.token_hex(32)
 
     @property
     def resolved_data_dir(self) -> Path:
