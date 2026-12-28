@@ -105,7 +105,10 @@ export default function App() {
       )}
 
       <main className="container">
-        {tab === "daily" && <DailyView syncTick={syncTick} onNotify={notify} />}
+        {/* Keep DailyView mounted so unsaved edits & lottery rows survive tab switching! */}
+        <div style={{ display: tab === "daily" ? "block" : "none" }}>
+          <DailyView syncTick={syncTick} onNotify={notify} />
+        </div>
         {tab === "history" && <HistoryView user={user} syncTick={syncTick} onNotify={notify} />}
         {tab === "lottery" && <LotteryView syncTick={syncTick} onNotify={notify} />}
         {tab === "settings" && <SettingsView user={user} isLight={isLight} setIsLight={setIsLight} onLogout={() => setUser(null)} onNotify={notify} />}

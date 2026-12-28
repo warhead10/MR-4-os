@@ -14,8 +14,9 @@ CREATE TABLE IF NOT EXISTS users (
     username    TEXT NOT NULL UNIQUE COLLATE NOCASE,
     name        TEXT NOT NULL,
     role        TEXT NOT NULL CHECK (role IN ('owner', 'staff')),
-    pin_hash    TEXT NOT NULL,
-    active      INTEGER NOT NULL DEFAULT 1,
+    pin_hash      TEXT NOT NULL,
+    token_version INTEGER NOT NULL DEFAULT 1,
+    active        INTEGER NOT NULL DEFAULT 1,
     created_at  TEXT NOT NULL,
     updated_at  TEXT NOT NULL
 );

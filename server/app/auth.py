@@ -45,10 +45,9 @@ def verify_pin(pin: str, stored: str) -> bool:
 
 
 def _rate_key(request: Request, username: str) -> str:
-    ip = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
-    if not ip and request.client:
-        ip = request.client.host
-    return f"{ip or 'unknown'}::{username.strip().lower()}"
+    # Do NOT trust spoofable X-Forwarded-For header; let uvicorn --proxy-headers handle trusted proxies.
+    ip = request.client.host if request.client else "unknown"
+    return f"{ip}::{username.strip().lower()}"
 
 
 def check_login_rate_limit(request: Request, username: str) -> None:
@@ -90,7 +89,14 @@ def reset_rate_limiter() -> None:
     _locked_until.clear()
 
 
-def create_token(user_id: int, username: str, role: str, *, remember: bool = False) -> tuple[str, int]:
+def create_token(
+    user_id: int,
+    username: str,
+    role: str,
+    *,
+    remember: bool = False,
+    token_version: int = 1,
+) -> tuple[str, int]:
     now = datetime.now(timezone.utc)
     ttl_seconds = (
         settings.jwt_remember_days * 86400 if remember else settings.jwt_expire_hours * 3600
@@ -99,6 +105,7 @@ def create_token(user_id: int, username: str, role: str, *, remember: bool = Fal
         "sub": str(user_id),
         "username": username,
         "role": role,
+        "tv": int(token_version),
         "iat": int(now.timestamp()),
         "exp": int((now + timedelta(seconds=ttl_seconds)).timestamp()),
     }
@@ -159,12 +166,22 @@ def get_current_user(
 
     with get_db() as conn:
         row = conn.execute(
-            "SELECT id, username, name, role, active FROM users WHERE id = ?",
+            "SELECT id, username, name, role, active, token_version FROM users WHERE id = ?",
             (user_id,),
         ).fetchone()
     if not row or not row["active"]:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User inactive or not found")
-    return dict(row)
+    # Reject tokens issued before password change / reset / disable
+    if int(payload.get("tv", 1)) != int(row["token_version"]):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session invalidated — please sign in again")
+    return {
+        "id": int(row["id"]),
+        "username": row["username"],
+        "name": row["name"],
+        "role": row["role"],
+        "active": int(row["active"]),
+        "token_version": int(row["token_version"]),
+    }
 
 
 def require_owner(user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:

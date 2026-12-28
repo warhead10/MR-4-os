@@ -40,6 +40,7 @@ export default function DailyView({ syncTick, onNotify }) {
   const [saving, setSaving] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [remoteStale, setRemoteStale] = useState(false);
+  const [loadError, setLoadError] = useState("");
   const [photoModal, setPhotoModal] = useState(null);
   const dirtyRef = useRef(false);
   dirtyRef.current = dirty;
@@ -60,6 +61,7 @@ export default function DailyView({ syncTick, onNotify }) {
     try {
       const data = await apiFetch(`/api/closeout/records/${encodeURIComponent(date)}`);
       const r = data.record;
+      setLoadError("");
       setRecordMeta({ status: r.status, can_edit: r.can_edit, saved_at: r.saved_at, version: r.version });
       setForm({
         taxable_sales: r.taxable_sales ?? "",
@@ -76,13 +78,21 @@ export default function DailyView({ syncTick, onNotify }) {
         notes: r.notes || "",
       });
       setEntries((data.lottery_entries || []).map(calcEntry));
-    } catch {
-      setRecordMeta(null);
-      setForm(EMPTY_FORM);
-      setEntries([]);
+      setDirty(false);
+      setRemoteStale(false);
+    } catch (err) {
+      // ONLY treat HTTP 404 as a brand-new blank day — never overwrite on network/500 errors!
+      if (err?.status === 404) {
+        setLoadError("");
+        setRecordMeta(null);
+        setForm(EMPTY_FORM);
+        setEntries([]);
+        setDirty(false);
+        setRemoteStale(false);
+      } else {
+        setLoadError(err?.message || "Could not load this day from server.");
+      }
     }
-    setDirty(false);
-    setRemoteStale(false);
   }, [date]);
 
   // Changing date resets cleanly
@@ -110,7 +120,7 @@ export default function DailyView({ syncTick, onNotify }) {
     [form, scratchTotal]
   );
 
-  const locked = recordMeta && recordMeta.can_edit === false;
+  const locked = Boolean(loadError) || (recordMeta && recordMeta.can_edit === false);
 
   const setField = (key, value) => {
     setDirty(true);
@@ -297,6 +307,14 @@ export default function DailyView({ syncTick, onNotify }) {
           </div>
         </div>
       </div>
+
+      {/* Load error guard — prevents overwriting an existing day with a blank form */}
+      {loadError && (
+        <div className="card" style={{ background: "var(--red-bg)", borderColor: "var(--red)", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
+          <span style={{ fontSize: 12, color: "var(--red)" }}>Could not load {date}: {loadError}. Saving is paused so nothing gets overwritten.</span>
+          <button className="btn btn-danger btn-sm" onClick={() => loadRecord(true)}>Retry</button>
+        </div>
+      )}
 
       {/* Non-destructive remote update notice */}
       {remoteStale && (

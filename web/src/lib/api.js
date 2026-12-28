@@ -29,6 +29,7 @@ export async function apiFetch(path, options = {}) {
 
   if (RETRYABLE_HTTP.has(resp.status)) {
     const err = new Error(`Server temporarily unavailable (${resp.status}) — queued for retry.`);
+    err.status = resp.status;
     err.retryable = true;
     throw err;
   }
@@ -41,13 +42,17 @@ export async function apiFetch(path, options = {}) {
     }
     let msg = "Incorrect username or password.";
     try { const j = await resp.json(); msg = j.detail || msg; } catch {}
-    throw new Error(msg);
+    const err = new Error(msg);
+    err.status = 401;
+    throw err;
   }
 
   if (!resp.ok) {
     let msg = `Request failed (${resp.status})`;
     try { const j = await resp.json(); msg = j.detail || msg; } catch {}
-    throw new Error(msg);
+    const err = new Error(msg);
+    err.status = resp.status;
+    throw err;
   }
 
   const ct = resp.headers.get("content-type") || "";

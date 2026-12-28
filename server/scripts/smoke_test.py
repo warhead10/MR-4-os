@@ -26,6 +26,11 @@ def main() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         os.environ["DATA_DIR"] = tmp
         os.environ["JWT_SECRET"] = "smoke-test-secret-0123456789abcdef"
+        # Isolate smoke test from any production .env values
+        os.environ["COOKIE_SECURE"] = "false"
+        os.environ["CORS_ORIGINS"] = "[]"
+        os.environ["SETUP_TOKEN"] = ""
+        os.environ["AUTH_MAX_ATTEMPTS"] = "5"
 
         from app.auth import create_token, hash_pin, verify_pin
         from app.db import get_db, init_db
@@ -234,11 +239,33 @@ def main() -> None:
             s2 = client.post("/api/closeout/save", json={"business_date": "2026-12-20", "status": "saved", "taxable_sales": 120}).json()
             assert s1["saved_at"] == s2["saved_at"], "saved_at must NOT reset on staff edit!"
             assert client.post("/api/closeout/save", json={"business_date": "2026-12-20", "status": "draft", "taxable_sales": 120}).status_code == 403
-            # Lockout check after 5 wrong guesses
+            # Lockout check after 5 wrong guesses — EVEN if X-Forwarded-For is spoofed each time!
             client.post("/api/auth/logout")
-            codes = [client.post("/api/auth/login", json={"username": "owner", "password": "wrong"}).status_code for _ in range(5)]
-            assert codes[-1] == 429, f"Expected 429 lockout on 5th failure, got {codes}"
-        print("[OK] All security & regression checks passed (traversal, 404, lockout, lock bypass, bad dates).")
+            codes = [
+                client.post(
+                    "/api/auth/login",
+                    json={"username": "owner", "password": "wrong"},
+                    headers={"X-Forwarded-For": f"10.0.0.{i}"},
+                ).status_code
+                for i in range(5)
+            ]
+            assert codes[-1] == 429, f"Expected 429 lockout on 5th failure (XFF ignored), got {codes}"
+            # Token revocation check: old Bearer token MUST stop working after password change!
+            reset_rate_limiter()
+            r_login = client.post("/api/auth/login", json={"username": "owner", "password": "secretpassword"})
+            assert r_login.status_code == 200
+            old_tok = r_login.json()["token"]
+            client.cookies.clear()
+            assert client.get("/api/auth/me", headers={"Authorization": f"Bearer {old_tok}"}).status_code == 200
+            r_chg = client.post(
+                "/api/auth/change-password",
+                json={"current_password": "secretpassword", "new_password": "newsecretpassword"},
+                headers={"Authorization": f"Bearer {old_tok}"},
+            )
+            assert r_chg.status_code == 200
+            client.cookies.clear()
+            assert client.get("/api/auth/me", headers={"Authorization": f"Bearer {old_tok}"}).status_code == 401
+        print("[OK] All security & regression checks passed (traversal, 404, XFF lockout, token revocation, lock bypass, bad dates).")
 
     print("\nALL PHASE 1 SMOKE TESTS PASSED!")
 

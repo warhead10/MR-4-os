@@ -60,6 +60,10 @@ def init_db() -> None:
     now = utc_now_iso()
     with get_db() as conn:
         conn.executescript(schema_sql)
+        # Idempotent migration for existing installs (preserves all users & data!)
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+        if "token_version" not in cols:
+            conn.execute("ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1")
         conn.execute(
             "INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('version', ?)",
             (SCHEMA_VERSION,),

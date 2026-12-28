@@ -91,7 +91,7 @@ def setup_owner(body: SetupOwnerIn, request: Request, response: Response) -> dic
         )
         user_id = int(cur.lastrowid)
 
-    token, ttl = create_token(user_id, uname, "owner", remember=body.remember)
+    token, ttl = create_token(user_id, uname, "owner", remember=body.remember, token_version=1)
     set_session_cookie(response, request, token, ttl)
     return {
         "token": token,
@@ -106,7 +106,7 @@ def login(body: LoginIn, request: Request, response: Response) -> dict[str, obje
 
     with get_db() as conn:
         row = conn.execute(
-            "SELECT id, username, name, role, pin_hash, active FROM users WHERE username = ?",
+            "SELECT id, username, name, role, pin_hash, active, token_version FROM users WHERE username = ?",
             (uname,),
         ).fetchone()
 
@@ -121,7 +121,10 @@ def login(body: LoginIn, request: Request, response: Response) -> dict[str, obje
         raise HTTPException(status_code=code, detail=detail)
 
     clear_login_failures(request, uname)
-    token, ttl = create_token(int(row["id"]), row["username"], row["role"], remember=body.remember)
+    token, ttl = create_token(
+        int(row["id"]), row["username"], row["role"],
+        remember=body.remember, token_version=int(row["token_version"]),
+    )
     set_session_cookie(response, request, token, ttl)
     return {
         "token": token,
@@ -141,16 +144,25 @@ def me(user: dict = Depends(get_current_user)) -> dict:
 
 
 @router.post("/change-password")
-def change_password(body: ChangePasswordIn, user: dict = Depends(get_current_user)) -> dict[str, bool]:
+def change_password(
+    body: ChangePasswordIn,
+    request: Request,
+    response: Response,
+    user: dict = Depends(get_current_user),
+) -> dict[str, object]:
     with get_db() as conn:
-        row = conn.execute("SELECT pin_hash FROM users WHERE id = ?", (user["id"],)).fetchone()
+        row = conn.execute("SELECT pin_hash, token_version FROM users WHERE id = ?", (user["id"],)).fetchone()
         if not row or not verify_pin(body.current_password, row["pin_hash"]):
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Current password is incorrect")
+        new_tv = int(row["token_version"]) + 1
         conn.execute(
-            "UPDATE users SET pin_hash = ?, updated_at = ? WHERE id = ?",
-            (hash_pin(body.new_password), utc_now_iso(), user["id"]),
+            "UPDATE users SET pin_hash = ?, token_version = ?, updated_at = ? WHERE id = ?",
+            (hash_pin(body.new_password), new_tv, utc_now_iso(), user["id"]),
         )
-    return {"ok": True}
+    # Reissue fresh cookie for THIS device while invalidating all old tokens/other devices
+    new_token, ttl = create_token(user["id"], user["username"], user["role"], remember=True, token_version=new_tv)
+    set_session_cookie(response, request, new_token, ttl)
+    return {"ok": True, "token": new_token}
 
 
 @router.get("/users")
@@ -192,9 +204,10 @@ def update_user(user_id: int, body: UpdateUserIn, owner: dict = Depends(require_
         name = body.name.strip() if body.name is not None else row["name"]
         role = body.role if body.role is not None else row["role"]
         active = int(body.active) if body.active is not None else row["active"]
+        bump_tv = 1 if (body.active is False or (body.role is not None and body.role != row["role"])) else 0
         conn.execute(
-            "UPDATE users SET name=?, role=?, active=?, updated_at=? WHERE id=?",
-            (name, role, active, utc_now_iso(), user_id),
+            "UPDATE users SET name=?, role=?, active=?, token_version=token_version+?, updated_at=? WHERE id=?",
+            (name, role, active, bump_tv, utc_now_iso(), user_id),
         )
         updated = conn.execute(
             "SELECT id, username, name, role, active, created_at, updated_at FROM users WHERE id = ?",
@@ -207,7 +220,7 @@ def update_user(user_id: int, body: UpdateUserIn, owner: dict = Depends(require_
 def reset_user_password(user_id: int, body: ResetPasswordIn, _: dict = Depends(require_owner)) -> dict[str, bool]:
     with get_db() as conn:
         cur = conn.execute(
-            "UPDATE users SET pin_hash=?, updated_at=? WHERE id=?",
+            "UPDATE users SET pin_hash=?, token_version=token_version+1, updated_at=? WHERE id=?",
             (hash_pin(body.new_password), utc_now_iso(), user_id),
         )
         if cur.rowcount == 0:

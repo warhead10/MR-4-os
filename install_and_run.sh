@@ -79,6 +79,10 @@ if [ ! -f .env ]; then
   echo "Created .env with fresh random JWT_SECRET."
 else
   echo "Keeping existing .env."
+  if grep -q 'CORS_ORIGINS=\["\*"\]' .env 2>/dev/null || grep -q '^JWT_EXPIRE_HOURS=168' .env 2>/dev/null; then
+    echo "NOTICE: Existing .env has old defaults (CORS_ORIGINS=[\"*\"] or JWT_EXPIRE_HOURS=168)."
+    echo "        Review .env against .env.example to tighten (never overwrites your JWT_SECRET)."
+  fi
 fi
 chmod +x "$SERVER_DIR/scripts/"*.sh
 
