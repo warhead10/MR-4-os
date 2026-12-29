@@ -35,15 +35,22 @@ class Settings(BaseSettings):
     jwt_expire_hours: int = 12
     jwt_remember_days: int = 30
     cookie_secure: bool = False  # Set true behind HTTPS proxy (Tailscale / Cloudflare)
-    setup_token: str = ""        # Optional token required for first-time /setup-owner
+    setup_token: str = ""        # Required for first-time /setup-owner unless allow_open_setup=True
+    allow_open_setup: bool = False
     auth_max_attempts: int = 5
     auth_lockout_seconds: int = 300
 
+    # Upload safety limits
+    max_upload_bytes: int = 12 * 1024 * 1024  # 12 MB per image
+    max_files_per_upload: int = 5
+    max_daily_uploads: int = 60
+
     # Ollama Local AI
     ollama_url: str = "http://127.0.0.1:11434"
-    ollama_model: str = "qwen3-vl:8b"
-    ollama_fallback_model: str = "qwen3-vl:4b"
-    ollama_num_ctx: int = 4096
+    ollama_model: str = "glm-ocr"               # Dedicated OCR vision model (~1.8 GB, OmniDocBench #1)
+    ollama_json_model: str = "qwen2.5-coder:7b" # Fast text->JSON structurer (Stage 2)
+    ollama_fallback_model: str = "qwen3-vl:8b"
+    ollama_num_ctx: int = 6144
     ollama_timeout_seconds: int = 180
     ollama_keep_alive: str = "10m"
 

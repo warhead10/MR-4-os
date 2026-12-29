@@ -60,28 +60,41 @@ export async function apiFetch(path, options = {}) {
   return resp;
 }
 
-export async function uploadOCR(docType, businessDate, files) {
+function makeIdemKey() {
+  if (typeof crypto !== "undefined" && crypto.randomUUID) return crypto.randomUUID();
+  return `${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
+export async function uploadOCR(docType, businessDate, files, idemKey = makeIdemKey()) {
   const form = new FormData();
   form.append("doc_type", docType);
   form.append("business_date", businessDate);
   files.forEach((f) => form.append("files", f, f.name));
   try {
-    return await apiFetch("/api/ocr/upload", { method: "POST", body: form });
+    return await apiFetch("/api/ocr/upload", {
+      method: "POST",
+      body: form,
+      headers: { "Idempotency-Key": idemKey },
+    });
   } catch (err) {
     if (isNetworkOrGatewayError(err)) {
-      await enqueueOffline({ kind: "ocr_upload", docType, businessDate, files });
+      await enqueueOffline({ kind: "ocr_upload", docType, businessDate, files, idemKey });
       return { queued_offline: true };
     }
     throw err;
   }
 }
 
-export async function saveCloseout(payload) {
+export async function saveCloseout(payload, idemKey = makeIdemKey()) {
   try {
-    return await apiFetch("/api/closeout/save", { method: "POST", body: JSON.stringify(payload) });
+    return await apiFetch("/api/closeout/save", {
+      method: "POST",
+      body: JSON.stringify(payload),
+      headers: { "Idempotency-Key": idemKey },
+    });
   } catch (err) {
     if (isNetworkOrGatewayError(err)) {
-      await enqueueOffline({ kind: "closeout_save", payload });
+      await enqueueOffline({ kind: "closeout_save", payload, idemKey });
       return { queued_offline: true };
     }
     throw err;
@@ -93,19 +106,24 @@ export async function flushOfflineQueue() {
   let sent = 0;
   for (const item of items) {
     try {
+      const headers = item.idemKey ? { "Idempotency-Key": item.idemKey } : {};
       if (item.kind === "ocr_upload") {
         const form = new FormData();
         form.append("doc_type", item.docType);
         form.append("business_date", item.businessDate);
         item.files.forEach((f) => form.append("files", f, f.name || "photo.jpg"));
-        await apiFetch("/api/ocr/upload", { method: "POST", body: form });
+        await apiFetch("/api/ocr/upload", { method: "POST", body: form, headers });
       } else if (item.kind === "closeout_save") {
-        await apiFetch("/api/closeout/save", { method: "POST", body: JSON.stringify(item.payload) });
+        await apiFetch("/api/closeout/save", { method: "POST", body: JSON.stringify(item.payload), headers });
       }
       await removeOffline(item.id);
       sent += 1;
     } catch (err) {
       if (isNetworkOrGatewayError(err)) break;
+      // Drop permanently rejected items (e.g. 409 conflict / 400 validation) so queue doesn't stall forever
+      if (err && err.status && err.status >= 400 && err.status < 500) {
+        await removeOffline(item.id);
+      }
     }
   }
   return { sent, remaining: (await listOffline()).length };

@@ -5,7 +5,7 @@
 #
 # What it does (idempotent — safe to re-run anytime for updates!):
 #   1. Checks & installs OS deps (python3-venv, libheif1, curl, openssl, etc.)
-#   2. Checks & installs Ollama (if missing), tunes for RTX 3070 8 GB, pulls qwen3-vl:8b
+#   2. Checks & installs Ollama (if missing), tunes for RTX 3070 8 GB, pulls glm-ocr + qwen2.5-coder:7b
 #   3. Creates Python venv, installs requirements, generates .env (keeps existing!)
 #   4. Builds React (Vite) PWA into server/static/ (if prebuilt files missing & npm exists)
 #   5. Runs smoke_test.py (verifies DB, auth, math, checksums, PDF, backup, 7 OCR handlers)
@@ -21,7 +21,8 @@ APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_USER="${SUDO_USER:-$(whoami)}"
 SERVER_DIR="$APP_DIR/server"
 WEB_DIR="$APP_DIR/web"
-MODEL="${OLLAMA_MODEL:-qwen3-vl:8b}"
+MODEL="${OLLAMA_MODEL:-glm-ocr}"
+JSON_MODEL="${OLLAMA_JSON_MODEL:-qwen2.5-coder:7b}"
 
 echo "=========================================="
 echo "  Mr4 Mart OS — Turnkey Server Installer"
@@ -57,10 +58,16 @@ sudo systemctl enable ollama
 sudo systemctl restart ollama
 sleep 2
 if ! ollama list | awk '{print $1}' | grep -q "^${MODEL}"; then
-  echo "Pulling $MODEL (first time only — ~5-6 GB)..."
+  echo "Pulling $MODEL (dedicated OCR model — ~2.2 GB)..."
   ollama pull "$MODEL"
 else
   echo "$MODEL already installed."
+fi
+if [ -n "$JSON_MODEL" ] && ! ollama list | awk '{print $1}' | grep -q "^${JSON_MODEL}"; then
+  echo "Pulling $JSON_MODEL (JSON structuring model — ~4.7 GB)..."
+  ollama pull "$JSON_MODEL"
+else
+  echo "$JSON_MODEL already installed."
 fi
 
 # 3. Python venv & .env
@@ -74,9 +81,13 @@ pip install -r requirements.txt -q
 if [ ! -f .env ]; then
   cp .env.example .env
   SECRET="$(openssl rand -hex 32)"
+  SETUP_TOK="$(openssl rand -hex 16)"
   sed -i "s/^JWT_SECRET=.*/JWT_SECRET=${SECRET}/" .env
+  sed -i "s/^SETUP_TOKEN=.*/SETUP_TOKEN=${SETUP_TOK}/" .env
   sed -i "s/^OLLAMA_MODEL=.*/OLLAMA_MODEL=${MODEL}/" .env
-  echo "Created .env with fresh random JWT_SECRET."
+  sed -i "s/^OLLAMA_JSON_MODEL=.*/OLLAMA_JSON_MODEL=${JSON_MODEL}/" .env
+  echo "Created .env with fresh random JWT_SECRET and SETUP_TOKEN."
+  echo ">>> SAVE THIS ONE-TIME SETUP TOKEN (for creating the first Owner account): $SETUP_TOK"
 else
   echo "Keeping existing .env."
   if grep -q 'CORS_ORIGINS=\["\*"\]' .env 2>/dev/null || grep -q '^JWT_EXPIRE_HOURS=168' .env 2>/dev/null; then

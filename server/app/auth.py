@@ -5,7 +5,6 @@ import hashlib
 import hmac
 import secrets
 import time
-from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -19,10 +18,6 @@ from app.db import get_db
 COOKIE_NAME = "mr4_session"
 _PBKDF2_ITERS = 240_000
 _bearer = HTTPBearer(auto_error=False)
-
-# In-memory brute-force protection: key -> list of failed attempt timestamps + lockout_until
-_failed_attempts: dict[str, list[float]] = defaultdict(list)
-_locked_until: dict[str, float] = {}
 
 
 def hash_pin(pin: str) -> str:
@@ -52,10 +47,11 @@ def _rate_key(request: Request, username: str) -> str:
 
 def check_login_rate_limit(request: Request, username: str) -> None:
     key = _rate_key(request, username)
-    now = time.monotonic()
-    until = _locked_until.get(key, 0.0)
-    if until > now:
-        retry_after = max(1, int(round(until - now)))
+    now = time.time()
+    with get_db() as conn:
+        row = conn.execute("SELECT locked_until FROM login_attempts WHERE rate_key = ?", (key,)).fetchone()
+    if row and float(row["locked_until"]) > now:
+        retry_after = max(1, int(round(float(row["locked_until"]) - now)))
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail=f"Too many failed attempts. Try again in {retry_after}s.",
@@ -65,28 +61,48 @@ def check_login_rate_limit(request: Request, username: str) -> None:
 
 def record_login_failure(request: Request, username: str) -> int:
     key = _rate_key(request, username)
-    now = time.monotonic()
-    window_start = now - settings.auth_lockout_seconds
-    attempts = [t for t in _failed_attempts[key] if t >= window_start]
-    attempts.append(now)
-    _failed_attempts[key] = attempts
-    if len(attempts) >= settings.auth_max_attempts:
-        _locked_until[key] = now + settings.auth_lockout_seconds
-        _failed_attempts[key].clear()
-        return 0
-    return settings.auth_max_attempts - len(attempts)
+    now = time.time()
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT attempts, window_start FROM login_attempts WHERE rate_key = ?",
+            (key,),
+        ).fetchone()
+        if row and (now - float(row["window_start"])) <= settings.auth_lockout_seconds:
+            attempts = int(row["attempts"]) + 1
+            win_start = float(row["window_start"])
+        else:
+            attempts = 1
+            win_start = now
+
+        if attempts >= settings.auth_max_attempts:
+            locked_until = now + settings.auth_lockout_seconds
+            conn.execute(
+                """INSERT INTO login_attempts(rate_key, attempts, window_start, locked_until)
+                   VALUES (?, 0, ?, ?)
+                   ON CONFLICT(rate_key) DO UPDATE SET attempts=0, window_start=excluded.window_start, locked_until=excluded.locked_until""",
+                (key, now, locked_until),
+            )
+            return 0
+
+        conn.execute(
+            """INSERT INTO login_attempts(rate_key, attempts, window_start, locked_until)
+               VALUES (?, ?, ?, 0)
+               ON CONFLICT(rate_key) DO UPDATE SET attempts=excluded.attempts, window_start=excluded.window_start, locked_until=0""",
+            (key, attempts, win_start),
+        )
+        return settings.auth_max_attempts - attempts
 
 
 def clear_login_failures(request: Request, username: str) -> None:
     key = _rate_key(request, username)
-    _failed_attempts.pop(key, None)
-    _locked_until.pop(key, None)
+    with get_db() as conn:
+        conn.execute("DELETE FROM login_attempts WHERE rate_key = ?", (key,))
 
 
 def reset_rate_limiter() -> None:
     """Helper for tests."""
-    _failed_attempts.clear()
-    _locked_until.clear()
+    with get_db() as conn:
+        conn.execute("DELETE FROM login_attempts")
 
 
 def create_token(

@@ -253,6 +253,7 @@ export default function DailyView({ syncTick, onNotify }) {
       const payload = {
         business_date: date,
         status: saveStatus,
+        expected_version: recordMeta?.version ?? null,
         taxable_sales: parseMoney(form.taxable_sales),
         non_tax_sales: parseMoney(form.non_tax_sales),
         lotto_net_sales: parseMoney(form.lotto_net_sales),
@@ -275,10 +276,15 @@ export default function DailyView({ syncTick, onNotify }) {
         setRecordMeta({ status: res.status, can_edit: res.can_edit, saved_at: res.saved_at, version: res.version });
         setDirty(false);
         setRemoteStale(false);
-        onNotify(saveStatus === "draft" ? `Draft saved for ${date}.` : `Saved ${date} closeout!`);
+        onNotify(saveStatus === "draft" ? `Draft saved for ${date}.` : `Saved ${date} closeout (v${res.version})!`);
       }
     } catch (err) {
-      onNotify(`Save failed: ${err.message}`, true);
+      if (err?.status === 409) {
+        setRemoteStale(true);
+        onNotify("Conflict: another device saved a newer version. Review or Reload Server Copy.", true);
+      } else {
+        onNotify(`Save failed: ${err.message}`, true);
+      }
     } finally {
       setSaving(false);
     }

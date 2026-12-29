@@ -43,14 +43,20 @@ class EventBus:
 
     def publish(self, event: str, data: dict[str, Any]) -> None:
         ev = SyncEvent(event=event, data=data)
-        stale: list[asyncio.Queue[SyncEvent]] = []
+        stale: list[asyncio.Queue[SyncEvent | None]] = []
         for q in list(self._subscribers):
             try:
                 q.put_nowait(ev)
             except asyncio.QueueFull:
                 stale.append(q)
         for q in stale:
+            # Force client SSE stream to close & reconnect so it never misses updates silently
             self._subscribers.discard(q)
+            try:
+                q.get_nowait()
+                q.put_nowait(None)
+            except Exception:
+                pass
 
     def publish_threadsafe(self, event: str, data: dict[str, Any]) -> None:
         if self._loop and self._loop.is_running():

@@ -8,9 +8,15 @@ Type=simple
 User=rhead
 WorkingDirectory=/home/rhead/mr4-mart-os/server
 EnvironmentFile=/home/rhead/mr4-mart-os/server/.env
-ExecStart=/home/rhead/mr4-mart-os/server/.venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000
+ExecStart=/home/rhead/mr4-mart-os/server/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000
 Restart=always
 RestartSec=3
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/home/rhead/mr4-mart-os/server/data
 
 [Install]
 WantedBy=multi-user.target

@@ -29,7 +29,8 @@ def main() -> None:
         # Isolate smoke test from any production .env values
         os.environ["COOKIE_SECURE"] = "false"
         os.environ["CORS_ORIGINS"] = "[]"
-        os.environ["SETUP_TOKEN"] = ""
+        os.environ["SETUP_TOKEN"] = "test-setup-token-xyz"
+        os.environ["ALLOW_OPEN_SETUP"] = "false"
         os.environ["AUTH_MAX_ATTEMPTS"] = "5"
 
         from app.auth import create_token, hash_pin, verify_pin
@@ -223,22 +224,58 @@ def main() -> None:
             # Public health must NOT leak db_path
             h = client.get("/api/health").json()
             assert "db_path" not in h and h["status"] == "ok"
-            # Bootstrap owner + test brute-force lockout (5 attempts)
-            r_setup = client.post("/api/auth/setup-owner", json={"username": "owner", "name": "Boss", "password": "secretpassword"})
-            assert r_setup.status_code == 201
+            # Finding 1: first-owner setup MUST reject missing/wrong setup token
+            assert client.post("/api/auth/setup-owner", json={"username": "owner", "name": "Boss", "password": "secretpassword"}).status_code == 403
+            assert client.post("/api/auth/setup-owner", json={"username": "owner", "name": "Boss", "password": "secretpassword", "setup_token": "wrong"}).status_code == 403
+            r_setup = client.post("/api/auth/setup-owner", json={"username": "owner", "name": "Boss", "password": "secretpassword", "setup_token": "test-setup-token-xyz"})
+            assert r_setup.status_code == 201 and "token" not in r_setup.json()
             # Test bad doc_type & bad date on OCR upload
             assert client.post("/api/ocr/upload", data={"doc_type": "../evil", "business_date": "2026-12-21"}, files={"files": ("a.jpg", b"x", "image/jpeg")}).status_code == 400
             assert client.post("/api/ocr/upload", data={"doc_type": "gas_report", "business_date": "banana"}, files={"files": ("a.jpg", b"x", "image/jpeg")}).status_code == 400
+            # Finding 3: fake/corrupt image MUST be rejected (not saved!)
+            assert client.post("/api/ocr/upload", data={"doc_type": "gas_report", "business_date": "2026-12-21"}, files={"files": ("fake.jpg", b"not-a-real-image", "image/jpeg")}).status_code == 400
+            # Valid tiny JPEG upload + idempotency key returns SAME job_id
+            import io
+            from PIL import Image
+            buf = io.BytesIO()
+            Image.new("RGB", (4, 4), color="white").save(buf, format="JPEG")
+            jpeg_bytes = buf.getvalue()
+            u1 = client.post("/api/ocr/upload", data={"doc_type": "gas_report", "business_date": "2026-12-21"}, files={"files": ("ok.jpg", jpeg_bytes, "image/jpeg")}, headers={"Idempotency-Key": "idem-upload-1"})
+            u2 = client.post("/api/ocr/upload", data={"doc_type": "gas_report", "business_date": "2026-12-21"}, files={"files": ("ok.jpg", jpeg_bytes, "image/jpeg")}, headers={"Idempotency-Key": "idem-upload-1"})
+            assert u1.status_code == 202 and u2.status_code == 202 and u1.json()["job_id"] == u2.json()["job_id"]
             # Test bad date on closeout save
             assert client.post("/api/closeout/save", json={"business_date": "banana"}).status_code == 400
+            # Finding 2: backend MUST ignore tampered sold/total and recompute authoritatively!
+            tamp = client.post("/api/closeout/save", json={
+                "business_date": "2026-12-18",
+                "status": "saved",
+                "entries": [{"slot_no": 1, "value": 10, "open_val": 5, "close_val": 7, "sold": 999, "total": 99999.0}],
+            })
+            assert tamp.status_code == 200 and tamp.json()["scratch_lottery_sales"] == 20.0
+            # Finding 4: explicit empty entries=[] MUST delete stored lottery_entries!
+            clr = client.post("/api/closeout/save", json={
+                "business_date": "2026-12-18",
+                "status": "saved",
+                "expected_version": tamp.json()["version"],
+                "entries": [],
+            })
+            assert clr.status_code == 200 and clr.json()["scratch_lottery_sales"] == 0.0
+            assert len(client.get("/api/closeout/records/2026-12-18").json()["lottery_entries"]) == 0
+            # Finding 5: stale expected_version MUST return HTTP 409 Conflict!
+            assert client.post("/api/closeout/save", json={
+                "business_date": "2026-12-18",
+                "status": "saved",
+                "expected_version": 1,
+                "taxable_sales": 500,
+            }).status_code == 409
             # Create staff user & test 24h lock immutability + draft revert block
             assert client.post("/api/auth/users", json={"username": "staff1", "name": "Emp", "role": "staff", "password": "staffpassword"}).status_code == 201
             client.post("/api/auth/logout")
             assert client.post("/api/auth/login", json={"username": "staff1", "password": "staffpassword"}).status_code == 200
             s1 = client.post("/api/closeout/save", json={"business_date": "2026-12-20", "status": "saved", "taxable_sales": 100}).json()
-            s2 = client.post("/api/closeout/save", json={"business_date": "2026-12-20", "status": "saved", "taxable_sales": 120}).json()
+            s2 = client.post("/api/closeout/save", json={"business_date": "2026-12-20", "status": "saved", "expected_version": s1["version"], "taxable_sales": 120}).json()
             assert s1["saved_at"] == s2["saved_at"], "saved_at must NOT reset on staff edit!"
-            assert client.post("/api/closeout/save", json={"business_date": "2026-12-20", "status": "draft", "taxable_sales": 120}).status_code == 403
+            assert client.post("/api/closeout/save", json={"business_date": "2026-12-20", "status": "draft", "expected_version": s2["version"], "taxable_sales": 120}).status_code == 403
             # Lockout check after 5 wrong guesses — EVEN if X-Forwarded-For is spoofed each time!
             client.post("/api/auth/logout")
             codes = [
@@ -250,22 +287,21 @@ def main() -> None:
                 for i in range(5)
             ]
             assert codes[-1] == 429, f"Expected 429 lockout on 5th failure (XFF ignored), got {codes}"
-            # Token revocation check: old Bearer token MUST stop working after password change!
+            # Token revocation check: old session token MUST stop working after password change!
             reset_rate_limiter()
             r_login = client.post("/api/auth/login", json={"username": "owner", "password": "secretpassword"})
-            assert r_login.status_code == 200
-            old_tok = r_login.json()["token"]
-            client.cookies.clear()
-            assert client.get("/api/auth/me", headers={"Authorization": f"Bearer {old_tok}"}).status_code == 200
+            assert r_login.status_code == 200 and "token" not in r_login.json()
+            old_cookie = r_login.cookies.get("mr4_session")
+            assert old_cookie
+            assert client.get("/api/auth/me", headers={"Authorization": f"Bearer {old_cookie}"}).status_code == 200
             r_chg = client.post(
                 "/api/auth/change-password",
                 json={"current_password": "secretpassword", "new_password": "newsecretpassword"},
-                headers={"Authorization": f"Bearer {old_tok}"},
             )
             assert r_chg.status_code == 200
             client.cookies.clear()
-            assert client.get("/api/auth/me", headers={"Authorization": f"Bearer {old_tok}"}).status_code == 401
-        print("[OK] All security & regression checks passed (traversal, 404, XFF lockout, token revocation, lock bypass, bad dates).")
+            assert client.get("/api/auth/me", headers={"Authorization": f"Bearer {old_cookie}"}).status_code == 401
+        print("[OK] All security & integrity regression checks passed (setup token, fake image, idempotency, authoritative calc, empty replace, 409 lock, XFF lockout, token revocation).")
 
     print("\nALL PHASE 1 SMOKE TESTS PASSED!")
 

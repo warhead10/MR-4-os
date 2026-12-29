@@ -10,15 +10,49 @@ CREATE TABLE IF NOT EXISTS schema_meta (
 
 -- ── Users & Auth ─────────────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS users (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    username    TEXT NOT NULL UNIQUE COLLATE NOCASE,
-    name        TEXT NOT NULL,
-    role        TEXT NOT NULL CHECK (role IN ('owner', 'staff')),
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    username      TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    name          TEXT NOT NULL,
+    role          TEXT NOT NULL CHECK (role IN ('owner', 'staff')),
     pin_hash      TEXT NOT NULL,
     token_version INTEGER NOT NULL DEFAULT 1,
     active        INTEGER NOT NULL DEFAULT 1,
-    created_at  TEXT NOT NULL,
-    updated_at  TEXT NOT NULL
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL
+);
+
+-- Persistent login brute-force protection (survives server restarts)
+CREATE TABLE IF NOT EXISTS login_attempts (
+    rate_key     TEXT PRIMARY KEY,
+    attempts     INTEGER NOT NULL DEFAULT 0,
+    window_start REAL NOT NULL,
+    locked_until REAL NOT NULL DEFAULT 0
+);
+
+-- General audit trail for financial, lottery, and account mutations
+CREATE TABLE IF NOT EXISTS audit_log (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id     INTEGER REFERENCES users(id),
+    username    TEXT,
+    action      TEXT NOT NULL,
+    entity_type TEXT NOT NULL,
+    entity_id   TEXT,
+    before_json TEXT,
+    after_json  TEXT,
+    reason      TEXT,
+    created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_entity ON audit_log(entity_type, entity_id, created_at);
+
+-- Idempotency keys prevent duplicate OCR jobs / saves during offline retries
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+    idem_key      TEXT NOT NULL,
+    scope         TEXT NOT NULL,
+    user_id       INTEGER REFERENCES users(id),
+    status_code   INTEGER NOT NULL,
+    response_json TEXT NOT NULL,
+    created_at    TEXT NOT NULL,
+    PRIMARY KEY (idem_key, scope)
 );
 
 -- ── OCR Job Queue (Async Single-Worker for RTX 3070 8 GB) ────────────────────

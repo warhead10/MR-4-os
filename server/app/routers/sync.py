@@ -41,7 +41,7 @@ async def sync_stream(request: Request, user: dict = Depends(get_current_user)) 
 
     async def event_gen():
         hello = json.dumps({"event": "connected", "user": user["username"], "ts": utc_now_iso()})
-        yield f"event: connected\ndata: {hello}\n\n"
+        yield f"retry: 3000\nevent: connected\ndata: {hello}\n\n"
         q = bus.add_subscriber()
         try:
             while True:
@@ -49,6 +49,9 @@ async def sync_stream(request: Request, user: dict = Depends(get_current_user)) 
                     break
                 try:
                     ev = await asyncio.wait_for(q.get(), timeout=20.0)
+                    if ev is None:
+                        # Overflow sentinel — close stream cleanly so client reconnects & refreshes
+                        break
                     yield ev.to_sse()
                 except asyncio.TimeoutError:
                     yield ": keep-alive\n\n"

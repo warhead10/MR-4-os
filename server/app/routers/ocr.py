@@ -4,20 +4,24 @@ import json
 import secrets
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
-from fastapi.responses import FileResponse
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, UploadFile, status
+from fastapi.responses import FileResponse, JSONResponse
+from PIL import Image
 
 from app.auth import get_current_user
 from app.config import settings
 from app.db import get_db, utc_now_iso
 from app.ocr.handlers import PLANNED_DOC_TYPES, list_supported_doc_types
+from app.ocr.preprocess import HEIF_ENABLED  # ensures pillow_heif opener is registered if installed
 from app.ocr.queue import ocr_queue
+from app.services.audit import get_idempotent_response, store_idempotent_response
 from app.utils.dates import current_business_date, validate_business_date
 
 router = APIRouter(prefix="/api/ocr", tags=["ocr"])
 
 _ALLOWED_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif"}
 _ALLOWED_DOC_TYPES = set(PLANNED_DOC_TYPES.keys())
+_CHUNK_BYTES = 64 * 1024
 
 
 def _is_inside_media(p: str) -> bool:
@@ -35,9 +39,28 @@ def _job_row_to_dict(row) -> dict:
     d["parsed"] = json.loads(d.pop("parsed_json")) if d.get("parsed_json") else None
     d["warnings"] = json.loads(d.pop("warnings_json") or "[]")
     d["checksum_ok"] = None if d.get("checksum_ok") is None else bool(d["checksum_ok"])
-    # Auth-gated photo URLs (never expose unauthenticated /media!)
     d["media_urls"] = [f"/api/ocr/jobs/{d['id']}/photo/{i}" for i in range(len(paths))]
     return d
+
+
+def _cleanup_paths(paths: list[str]) -> None:
+    for p in paths:
+        try:
+            Path(p).unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+def _verify_real_image(dest: Path) -> None:
+    """Confirm uploaded bytes are a valid, decodable image (blocks spoofed/corrupt uploads)."""
+    try:
+        with Image.open(dest) as img:
+            img.verify()
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Uploaded file is not a valid image ({dest.suffix}): {exc}",
+        ) from exc
 
 
 @router.get("/doc-types")
@@ -51,8 +74,9 @@ async def upload_for_ocr(
     business_date: str | None = Form(None),
     files: list[UploadFile] = File(...),
     user: dict = Depends(get_current_user),
-) -> dict:
-    """Upload 1 or more photos (.JPG/.PNG/.HEIC) into the async OCR queue (strict allowlist)."""
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+):
+    """Upload 1–5 real image files with streaming size limits, image verification & idempotency."""
     clean_type = doc_type.strip()
     if clean_type not in _ALLOWED_DOC_TYPES:
         raise HTTPException(status_code=400, detail=f"Unknown doc_type '{doc_type}'.")
@@ -63,8 +87,28 @@ async def upload_for_ocr(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    # Check idempotency before saving any bytes to disk
+    with get_db() as conn:
+        cached = get_idempotent_response(conn, idempotency_key, f"ocr_upload:{bdate}:{clean_type}")
+        if cached:
+            code, payload = cached
+            return JSONResponse(status_code=code, content=payload)
+        daily_count = conn.execute(
+            "SELECT COUNT(*) AS c FROM ocr_jobs WHERE business_date = ?", (bdate,)
+        ).fetchone()["c"]
+        if int(daily_count) >= settings.max_daily_uploads:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=f"Daily upload limit ({settings.max_daily_uploads}) reached for {bdate}.",
+            )
+
     if not files:
         raise HTTPException(status_code=400, detail="At least one photo is required")
+    if len(files) > settings.max_files_per_upload:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Too many files ({len(files)}). Maximum {settings.max_files_per_upload} per upload.",
+        )
 
     media_root = settings.resolved_media_dir.resolve()
     day_dir = (media_root / bdate / clean_type).resolve()
@@ -73,23 +117,52 @@ async def upload_for_ocr(
     day_dir.mkdir(parents=True, exist_ok=True)
 
     saved_paths: list[str] = []
-    for f in files:
-        suffix = Path(f.filename or "photo.jpg").suffix.lower() or ".jpg"
-        if suffix not in _ALLOWED_SUFFIXES:
-            raise HTTPException(status_code=400, detail=f"Unsupported file type: {suffix}")
-        dest = (day_dir / f"{secrets.token_hex(8)}{suffix}").resolve()
-        if not dest.is_relative_to(media_root):
-            raise HTTPException(status_code=400, detail="Invalid destination path")
-        data = await f.read()
-        if not data:
-            continue
-        dest.write_bytes(data)
-        saved_paths.append(str(dest))
+    try:
+        for f in files:
+            suffix = Path(f.filename or "photo.jpg").suffix.lower() or ".jpg"
+            if suffix not in _ALLOWED_SUFFIXES:
+                raise HTTPException(status_code=400, detail=f"Unsupported file type: {suffix}")
+            dest = (day_dir / f"{secrets.token_hex(8)}{suffix}").resolve()
+            if not dest.is_relative_to(media_root):
+                raise HTTPException(status_code=400, detail="Invalid destination path")
 
-    if not saved_paths:
-        raise HTTPException(status_code=400, detail="Uploaded files were empty")
+            total_bytes = 0
+            with dest.open("wb") as out:
+                while True:
+                    chunk = await f.read(_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    total_bytes += len(chunk)
+                    if total_bytes > settings.max_upload_bytes:
+                        out.close()
+                        dest.unlink(missing_ok=True)
+                        raise HTTPException(
+                            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                            detail=f"Image exceeds max size of {settings.max_upload_bytes // (1024 * 1024)} MB.",
+                        )
+                    out.write(chunk)
+
+            if total_bytes == 0:
+                dest.unlink(missing_ok=True)
+                continue
+
+            saved_paths.append(str(dest))
+            _verify_real_image(dest)
+
+        if not saved_paths:
+            raise HTTPException(status_code=400, detail="Uploaded files were empty")
+    except Exception:
+        _cleanup_paths(saved_paths)
+        raise
 
     now = utc_now_iso()
+    payload: dict[str, object] = {
+        "doc_type": clean_type,
+        "business_date": bdate,
+        "status": "queued",
+        "photo_count": len(saved_paths),
+        "heif_enabled": HEIF_ENABLED,
+    }
     with get_db() as conn:
         cur = conn.execute(
             """INSERT INTO ocr_jobs(doc_type, business_date, photo_paths_json, status, created_by, created_at)
@@ -97,15 +170,11 @@ async def upload_for_ocr(
             (clean_type, bdate, json.dumps(saved_paths), user["id"], now),
         )
         job_id = int(cur.lastrowid)
+        payload["job_id"] = job_id
+        store_idempotent_response(conn, idempotency_key, f"ocr_upload:{bdate}:{clean_type}", user["id"], 202, payload)
 
     ocr_queue.enqueue(job_id)
-    return {
-        "job_id": job_id,
-        "doc_type": clean_type,
-        "business_date": bdate,
-        "status": "queued",
-        "photo_count": len(saved_paths),
-    }
+    return payload
 
 
 @router.get("/jobs")
@@ -149,7 +218,7 @@ def get_job(job_id: int, _: dict = Depends(get_current_user)) -> dict:
 
 @router.get("/jobs/{job_id}/photo/{index}")
 def get_job_photo(job_id: int, index: int, _: dict = Depends(get_current_user)) -> FileResponse:
-    """Auth-gated original receipt photo viewer (replaces public /media mount)."""
+    """Auth-gated original receipt photo viewer."""
     with get_db() as conn:
         row = conn.execute("SELECT photo_paths_json FROM ocr_jobs WHERE id = ?", (job_id,)).fetchone()
     if not row:
